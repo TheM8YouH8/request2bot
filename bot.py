@@ -48,6 +48,10 @@ NEW = "Новое обращение"
 REPORT = "Отчёт за сегодня"
 LIMIT = 850
 MAX_ATTACHMENTS = 10
+EXTRA_ATTACHMENTS_HINT = (
+    "Если нужно добавить больше фото или видео, после публикации прикрепите их "
+    "в комментариях к посту в группе обсуждений."
+)
 FILE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mkv"}
 log = logging.getLogger(__name__)
 
@@ -183,7 +187,7 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         ]])
         await message.answer(
             f"Пришлите до {MAX_ATTACHMENTS} фото или видео, по одному или альбомом. "
-            "Когда закончите, нажмите «Готово».",
+            f"Когда закончите, нажмите «Готово».\n\n{EXTRA_ATTACHMENTS_HINT}",
             reply_markup=buttons,
         )
 
@@ -217,7 +221,9 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         if len(attachments) >= MAX_ATTACHMENTS:
             if not draft["limit_reported"]:
                 await state.update_data(limit_reported=True)
-                await message.answer(f"Добавлено {MAX_ATTACHMENTS} вложений. Нажмите «Готово».")
+                await message.answer(
+                    f"Добавлено {MAX_ATTACHMENTS} вложений. Нажмите «Готово».\n\n{EXTRA_ATTACHMENTS_HINT}"
+                )
             return
         if attachments:
             first_kind, _ = next(iter(attachments.values()))
