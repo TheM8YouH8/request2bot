@@ -1,0 +1,127 @@
+import tempfile
+import unittest
+from contextlib import ExitStack
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.base import BaseSession
+from aiogram.types import Chat, Message, Update
+
+from bot import build_router
+from reports import report_pages
+from storage import STATUS_ACTIVE, STATUS_DONE, STATUS_NEW, Storage
+
+
+CHANNEL = -1001234567890
+USER = 123
+PRIVATE = {"id": USER, "type": "private"}
+ACCOUNT = {"id": USER, "is_bot": False, "first_name": "Tester"}
+ZONE = ZoneInfo("Europe/Moscow")
+NOW = int(datetime.now(ZONE).timestamp())
+
+
+class RecordingSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, *args, **kwargs):
+        raise AssertionError("No file downloads expected")
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        name = method.__api_method__
+        if name in {"answerCallbackQuery", "editMessageCaption"}:
+            return True
+        if name in {"sendMessage", "sendPhoto", "sendVideo", "sendDocument"}:
+            return Message(
+                message_id=len(self.calls), date=NOW,
+                chat=Chat(id=method.chat_id, type="private" if method.chat_id == USER else "channel"),
+            )
+        raise AssertionError(name)
+
+
+class BotFlowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_publish_reaction_and_admin_report(self):
+        with ExitStack() as resources:
+            directory = resources.enter_context(tempfile.TemporaryDirectory())
+            storage = Storage(Path(directory) / "bot.db")
+            resources.callback(storage.db.close)
+            session = RecordingSession()
+            async with Bot("123456:fake", session=session) as bot:
+                dispatcher = Dispatcher()
+                dispatcher.include_router(build_router(storage, CHANNEL, "test_channel", {USER}, ZONE))
+                update_id = 0
+
+                async def update(**fields):
+                    nonlocal update_id
+                    update_id += 1
+                    await dispatcher.feed_update(bot, Update.model_validate({"update_id": update_id, **fields}))
+
+                async def message(**fields):
+                    await update(message=dict(fields, message_id=update_id + 1, date=NOW,
+                                              chat=PRIVATE, **{"from": ACCOUNT}))
+
+                async def click(data):
+                    await update(callback_query={
+                        "id": str(update_id + 1), "from": ACCOUNT, "chat_instance": "test",
+                        "data": data, "message": {"message_id": 99, "date": NOW, "chat": PRIVATE},
+                    })
+
+                await message(text="/start")
+                await message(text="Новое обращение")
+                buttons = session.calls[-1].reply_markup.inline_keyboard
+                self.assertEqual(len(buttons), 7)
+                await click(buttons[3][0].callback_data)
+                await message(photo=[{
+                    "file_id": "test-photo", "file_unique_id": "unique", "width": 100, "height": 100,
+                }])
+                await message(text="Не открывается экран входа")
+                send_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
+                await click(send_button.callback_data)
+                await click(send_button.callback_data)
+                sends = [call for call in session.calls if call.__api_method__ == "sendPhoto"
+                         and call.chat_id == CHANNEL]
+                self.assertEqual(len(sends), 1)
+                edits = [call for call in session.calls if call.__api_method__ == "editMessageCaption"]
+                self.assertIn(f"ID сообщения — {edits[0].message_id}", edits[0].caption)
+
+                async def react(*emoji):
+                    await update(message_reaction_count={
+                        "chat": {"id": CHANNEL, "type": "channel"},
+                        "message_id": edits[0].message_id, "date": NOW,
+                        "reactions": [{"type": {"type": "emoji", "emoji": item}, "total_count": 1}
+                                      for item in emoji],
+                    })
+
+                for emoji, status in [(("👀",), STATUS_ACTIVE), (("👀", "🤝"), STATUS_DONE),
+                                      (("👀",), STATUS_ACTIVE), ((), STATUS_NEW)]:
+                    await react(*emoji)
+                    request = storage.requests_for_period(CHANNEL, NOW - 1, NOW + 1)[0]
+                    self.assertEqual(request["status"], status)
+                await react("🤝")
+                await message(text="/report")
+                self.assertIn("🤝 Обработано", session.calls[-1].text)
+                self.assertIn(f"https://t.me/test_channel/{edits[0].message_id}", session.calls[-1].text)
+
+    def test_report_keeps_late_requests_and_splits_long_lists(self):
+        storage = Storage(Path(":memory:"))
+        self.addCleanup(storage.db.close)
+        late = datetime(2026, 11, 27, 23, 59, 58, tzinfo=ZONE)
+        for number in range(80):
+            request, _ = storage.reserve_request(
+                str(number), CHANNEL, "Лента", "Текст " * 30, "photo", "file",
+            )
+            storage.record_publication(request["id"], number + 1, int(late.timestamp()))
+        pages = report_pages(storage, CHANNEL, "test_channel", late.date(), ZONE)
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(page.encode("utf-16-le")) <= 8192 for page in pages))
+        self.assertIn("Всего: 80", pages[0])
+        self.assertIn("https://t.me/test_channel/80", pages[-1])
+        self.assertTrue(storage.reserve_report(CHANNEL, late.date().isoformat()))
+        self.assertFalse(storage.reserve_report(CHANNEL, late.date().isoformat()))

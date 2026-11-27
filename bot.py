@@ -1,0 +1,376 @@
+import argparse
+import asyncio
+import logging
+import os
+import re
+from contextlib import suppress
+from datetime import datetime, time
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+    TelegramUnauthorizedError,
+)
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    MessageReactionCountUpdated,
+    MessageReactionUpdated,
+    ReactionTypeEmoji,
+    ReplyKeyboardMarkup,
+)
+from dotenv import load_dotenv
+
+from reports import report_pages, run_schedule, send_report
+from storage import Storage
+
+
+CATEGORIES = (
+    "Ачивки", "Главный экран", "Лента", "Авторизация", "Цифровой ассистент", "Профиль", "Другое",
+)
+NEW = "Новое обращение"
+REPORT = "Отчёт за сегодня"
+LIMIT = 850
+ALBUM_ERROR = "Пришлите один скриншот или одно видео отдельным сообщением."
+FILE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mkv"}
+log = logging.getLogger(__name__)
+
+
+class Form(StatesGroup):
+    category = State()
+    attachment = State()
+    description = State()
+    review = State()
+
+
+def menu(is_admin):
+    rows = [[KeyboardButton(text=NEW)]]
+    if is_admin:
+        rows.append([KeyboardButton(text=REPORT)])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def request_caption(number, category, description, message_id=None):
+    text = f"Обращение № {number:04d}\nКатегория — {category}\nОписание — {description}"
+    if message_id is not None:
+        text += f"\nID сообщения — {message_id}"
+    return text
+
+
+async def send_attachment(bot, target, kind, file_id, caption, markup=None):
+    send = {"photo": bot.send_photo, "video": bot.send_video, "document": bot.send_document}[kind]
+    return await send(target, file_id, caption=caption, reply_markup=markup)
+
+
+async def complete_caption(bot, storage, request):
+    caption = request_caption(
+        request["id"], request["category"], request["description"], request["message_id"],
+    )
+    try:
+        await bot.edit_message_caption(
+            chat_id=request["channel_id"], message_id=request["message_id"], caption=caption,
+        )
+    except TelegramBadRequest as error:
+        if "message is not modified" not in error.message.lower():
+            log.warning("Не удалось обновить подпись обращения № %s", request["id"])
+            return
+    except TelegramAPIError as error:
+        log.warning("Не удалось обновить подпись обращения № %s (%s)",
+                    request["id"], type(error).__name__)
+        return
+    storage.finish_caption(request["id"])
+
+
+def build_router(storage, channel_id, username, admin_ids, zone):
+    router = Router()
+    router.message.filter(F.chat.type == "private")
+    router.callback_query.filter(F.message.chat.type == "private")
+
+    @router.message(CommandStart())
+    async def welcome(message: Message):
+        await message.answer("Здесь можно сообщить о дефекте.",
+                             reply_markup=menu(message.from_user.id in admin_ids))
+
+    @router.message(Command("cancel"))
+    async def cancel(message: Message, state: FSMContext):
+        await state.clear()
+        await message.answer("Заполнение отменено.",
+                             reply_markup=menu(message.from_user.id in admin_ids))
+
+    @router.message(Command("report"))
+    @router.message(F.text == REPORT)
+    async def today(message: Message, bot: Bot):
+        if message.from_user.id not in admin_ids:
+            await message.answer("Отчёт доступен администраторам.")
+            return
+        now = datetime.now(zone)
+        await send_report(bot, message.chat.id,
+                          report_pages(storage, channel_id, username, now.date(), zone))
+
+    async def ask_category(message, state):
+        confirmation = uuid4().hex
+        await state.set_state(Form.category)
+        await state.set_data({"confirmation": confirmation})
+        buttons = [
+            [InlineKeyboardButton(text=category, callback_data=f"category:{confirmation}:{index}")]
+            for index, category in enumerate(CATEGORIES)
+        ]
+        await message.answer("Где обнаружили дефект?",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+    @router.message(Command("new"))
+    @router.message(F.text == NEW)
+    async def start_form(message: Message, state: FSMContext):
+        await ask_category(message, state)
+
+    @router.callback_query(Form.category, F.data.startswith("category:"))
+    async def choose_category(callback: CallbackQuery, state: FSMContext):
+        match = re.fullmatch(r"category:([0-9a-f]{32}):([0-6])", callback.data)
+        draft = await state.get_data()
+        if not match or match[1] != draft["confirmation"]:
+            await callback.answer("Эта кнопка устарела.")
+            return
+        await callback.answer()
+        await state.update_data(category=CATEGORIES[int(match[2])])
+        await state.set_state(Form.attachment)
+        await callback.message.answer("Пришлите один скриншот или одно видео.")
+
+    @router.message(Form.attachment)
+    async def attachment(message: Message, state: FSMContext):
+        if message.media_group_id:
+            if (await state.get_data()).get("rejected_album") != message.media_group_id:
+                await state.update_data(rejected_album=message.media_group_id)
+                await message.answer(ALBUM_ERROR)
+            return
+        if message.photo:
+            kind, media = "photo", message.photo[-1]
+        elif message.video:
+            kind, media = "video", message.video
+        elif message.document and Path(message.document.file_name or "").suffix.lower() in FILE_SUFFIXES:
+            kind, media = "document", message.document
+        else:
+            await message.answer(ALBUM_ERROR)
+            return
+        await state.update_data(media_kind=kind, file_id=media.file_id)
+        await state.set_state(Form.description)
+        await message.answer("Опишите дефект. Что сделали, что произошло и чего ожидали?")
+
+    @router.message(Form.description)
+    async def description(message: Message, state: FSMContext, bot: Bot):
+        text = (message.text or "").strip()
+        if not text or len(text.encode("utf-16-le")) > 2 * LIMIT:
+            await message.answer(f"Пришлите описание текстом. Максимум — {LIMIT} символов.")
+            return
+        draft = await state.get_data()
+        confirmation = draft["confirmation"]
+        buttons = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Отправить", callback_data=f"send:{confirmation}"),
+            InlineKeyboardButton(text="Исправить", callback_data=f"edit:{confirmation}"),
+            InlineKeyboardButton(text="Отменить", callback_data=f"cancel:{confirmation}"),
+        ]])
+        try:
+            await send_attachment(
+                bot, message.chat.id, draft["media_kind"], draft["file_id"],
+                f"Категория — {draft['category']}\nОписание — {text}\n\nТекст и вложение будут опубликованы.",
+                buttons,
+            )
+        except TelegramBadRequest:
+            await state.set_state(Form.attachment)
+            await message.answer("Telegram не принял вложение. Пришлите другой скриншот или видео.")
+            return
+        await state.update_data(description=text)
+        await state.set_state(Form.review)
+
+    @router.callback_query(Form.review, F.data.regexp(r"^(edit|cancel):[0-9a-f]{32}$"))
+    async def revise(callback: CallbackQuery, state: FSMContext):
+        action, confirmation = callback.data.split(":")
+        if confirmation != (await state.get_data()).get("confirmation"):
+            await callback.answer("Эта кнопка устарела.")
+            return
+        await callback.answer()
+        if action == "edit":
+            await ask_category(callback.message, state)
+        else:
+            await state.clear()
+            await callback.message.answer("Заполнение отменено.")
+
+    async def acknowledge(message, request):
+        await message.answer(
+            f"Обращение № {request['id']:04d} опубликовано.\n"
+            f"https://t.me/{username}/{request['message_id']}"
+        )
+
+    @router.callback_query(F.data.regexp(r"^send:[0-9a-f]{32}$"))
+    async def publish(callback: CallbackQuery, state: FSMContext, bot: Bot):
+        confirmation = callback.data.split(":")[1]
+        # Bind the persisted confirmation to its originating private chat.
+        key = f"{channel_id}:{callback.from_user.id}:{confirmation}"
+        request = storage.find_request(key)
+        if request and request["posting"] == "published":
+            await callback.answer()
+            await acknowledge(callback.message, request)
+            return
+        if request and request["posting"] == "pending":
+            await callback.answer("Публикация ожидает сверки.", show_alert=True)
+            return
+        draft = await state.get_data()
+        if await state.get_state() != Form.review.state or draft.get("confirmation") != confirmation:
+            await callback.answer("Эта кнопка устарела. Начните новое обращение.", show_alert=True)
+            return
+        await callback.answer()
+        request, should_send = storage.reserve_request(
+            key, channel_id, draft["category"], draft["description"], draft["media_kind"], draft["file_id"],
+        )
+        if not should_send:
+            return
+        try:
+            post = await send_attachment(
+                bot, channel_id, request["media_kind"], request["file_id"],
+                request_caption(request["id"], request["category"], request["description"]),
+            )
+        except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter, TelegramUnauthorizedError) as error:
+            storage.fail_request(request["id"])
+            log.warning("Канал отклонил обращение № %s (%s)", request["id"], type(error).__name__)
+            await callback.message.answer("Telegram отклонил публикацию. Попробуйте отправить ещё раз.")
+            return
+        except TelegramAPIError as error:
+            log.error("Обращение № %s требует сверки (%s)", request["id"], type(error).__name__)
+            await callback.message.answer(
+                f"Telegram не подтвердил публикацию обращения № {request['id']:04d}. "
+                "Сообщите этот номер администратору для сверки."
+            )
+            return
+        storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
+        request = storage.find_request(key)
+        await state.clear()
+        await complete_caption(bot, storage, request)
+        await acknowledge(callback.message, request)
+
+    @router.channel_post(F.chat.id == channel_id)
+    async def reconcile_post(post: Message):
+        match = re.match(r"^Обращение № (\d{4,})\n", post.caption or "")
+        if match is None:
+            return
+        request = storage.find_pending_publication(channel_id, int(match[1]))
+        if request is None:
+            return
+        expected = request_caption(request["id"], request["category"], request["description"])
+        if post.caption == expected:
+            storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
+
+    @router.message_reaction(F.chat.id == channel_id)
+    async def reaction(event: MessageReactionUpdated):
+        if event.user is None and event.actor_chat is None:
+            return
+        actor = f"user:{event.user.id}" if event.user else f"chat:{event.actor_chat.id}"
+        emoji = {item.emoji for item in event.new_reaction if isinstance(item, ReactionTypeEmoji)}
+        storage.record_reactions(channel_id, event.message_id, actor, "👀" in emoji, "🤝" in emoji)
+
+    @router.message_reaction_count(F.chat.id == channel_id)
+    async def reaction_count(event: MessageReactionCountUpdated):
+        emoji = {
+            item.type.emoji for item in event.reactions
+            if item.total_count and isinstance(item.type, ReactionTypeEmoji)
+        }
+        storage.record_reactions(channel_id, event.message_id, "total", "👀" in emoji, "🤝" in emoji)
+
+    @router.callback_query()
+    async def expired(callback: CallbackQuery):
+        await callback.answer("Эта кнопка устарела.")
+
+    @router.message()
+    async def fallback(message: Message, state: FSMContext):
+        hints = {
+            Form.category.state: "Выберите категорию кнопкой выше.",
+            Form.review.state: "Подтвердите отправку кнопкой под предпросмотром.",
+        }
+        await message.answer(hints.get(await state.get_state(), f"Нажмите «{NEW}»."),
+                             reply_markup=menu(message.from_user.id in admin_ids))
+
+    return router
+
+
+async def main(check_only):
+    load_dotenv()
+    token = os.environ.get("BOT_TOKEN")
+    channel = os.getenv("CHANNEL", "@epguleavrequest")
+    if not token:
+        raise SystemExit("Укажите BOT_TOKEN в окружении или в .env.")
+    async with Bot(token) as bot:
+        identity = await bot.get_me()
+        chat = await bot.get_chat(channel)
+        member = await bot.get_chat_member(chat.id, identity.id)
+        if chat.type != "channel" or not chat.username:
+            raise SystemExit("CHANNEL должен указывать на публичный Telegram-канал.")
+        if member.status != "administrator" or not getattr(member, "can_post_messages", False):
+            raise SystemExit("Боту нужны права администратора канала и разрешение публиковать сообщения.")
+        webhook = await bot.get_webhook_info()
+        if check_only:
+            reactions = chat.available_reactions
+            available = ("все стандартные" if reactions is None else
+                         ", ".join(item.emoji for item in reactions if isinstance(item, ReactionTypeEmoji)))
+            print(f"Бот @{identity.username}, канал @{chat.username}, публикация разрешена.")
+            print(f"Группа обсуждений: {chat.linked_chat_id or 'не подключена'}. Реакции: {available or 'нет'}.")
+            print(f"Активный webhook: {'да' if webhook.url else 'нет'}.")
+            return
+        if webhook.url:
+            raise SystemExit("У бота активен webhook. Для запуска в режиме polling его нужно отключить.")
+        if not chat.linked_chat_id:
+            log.warning("У канала нет группы обсуждений. У постов не будет кнопки «Комментировать».")
+        if chat.available_reactions is not None:
+            emoji = {item.emoji for item in chat.available_reactions if isinstance(item, ReactionTypeEmoji)}
+            missing = {"👀", "🤝"} - emoji
+            if missing:
+                log.warning("В канале недоступны реакции для статусов: %s", " ".join(sorted(missing)))
+        admin_ids = {int(value) for value in os.getenv("REPORT_ADMIN_IDS", "").split(",") if value.strip()}
+        zone = ZoneInfo(os.getenv("REPORT_TIME_ZONE", "Europe/Moscow"))
+        report_time = time.fromisoformat(os.getenv("REPORT_TIME", "00:05"))
+        storage = Storage(Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3")))
+        dispatcher = Dispatcher()
+        dispatcher.include_router(build_router(storage, chat.id, chat.username, admin_ids, zone))
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Открыть меню"),
+            BotCommand(command="new", description="Новое обращение"),
+            BotCommand(command="cancel", description="Отменить заполнение"),
+        ])
+
+        async def repair_captions():
+            for request in storage.unfinished_captions(chat.id):
+                await complete_caption(bot, storage, request)
+
+        schedule = asyncio.create_task(
+            run_schedule(bot, storage, chat.id, chat.username, report_time, zone, repair_captions)
+        )
+        try:
+            await dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False,
+                                           allowed_updates=dispatcher.resolve_used_update_types())
+        finally:
+            schedule.cancel()
+            try:
+                with suppress(asyncio.CancelledError):
+                    await schedule
+            finally:
+                storage.db.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true", help="Проверить настройки через Telegram без публикаций")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        asyncio.run(main(parser.parse_args().check))
+    except TelegramAPIError as error:
+        raise SystemExit(f"Не удалось подключиться к Telegram ({type(error).__name__}).") from None

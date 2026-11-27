@@ -1,0 +1,72 @@
+import asyncio
+import logging
+from datetime import datetime, time, timedelta
+
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import LinkPreviewOptions
+
+from storage import STATUS_ACTIVE, STATUS_DONE, STATUS_NEW
+
+
+log = logging.getLogger(__name__)
+GROUPS = ((STATUS_NEW, "⚪"), (STATUS_ACTIVE, "👀"), (STATUS_DONE, "🤝"))
+
+
+def report_pages(storage, channel_id, username, day, zone):
+    start = datetime.combine(day, time.min, zone).timestamp()
+    end = datetime.combine(day + timedelta(days=1), time.min, zone).timestamp()
+    requests = storage.requests_for_period(channel_id, start, end)
+    title = f"Отчёт за {day:%d.%m.%Y}"
+    totals = " · ".join(
+        f"{icon} {sum(row['status'] == status for row in requests)}"
+        for status, icon in GROUPS
+    )
+    header = f"{title}\nВсего: {len(requests)} · {totals}"
+    if not requests:
+        return [header + "\n\nЗа этот день обращений пока нет."]
+
+    pages = [header]
+    for status, icon in GROUPS:
+        rows = [row for row in requests if row["status"] == status]
+        if not rows:
+            continue
+        heading = f"{icon} {status}"
+        section = f"\n\n{heading}"
+        for row in rows:
+            summary = " ".join(row["description"].split())
+            if len(summary) > 100:
+                summary = summary[:97] + "…"
+            line = (f"\n№ {row['id']:04d} · {row['category']} — {summary}"
+                    f"\nhttps://t.me/{username}/{row['message_id']}")
+            # Leave room for a section heading and keep well below Telegram's limit.
+            if len((pages[-1] + section + line).encode("utf-16-le")) > 7200:
+                pages.append(f"{title} (продолжение)\n\n{heading}")
+            else:
+                pages[-1] += section
+            pages[-1] += line
+            section = ""
+    return pages
+
+
+async def send_report(bot, target, pages):
+    for page in pages:
+        await bot.send_message(target, page, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
+async def run_schedule(bot, storage, channel_id, username, report_time, zone, repair_captions):
+    while True:
+        await repair_captions()
+        now = datetime.now(zone)
+        # Run after the day closes so late-night requests are included.
+        day = now.date() - timedelta(days=1)
+        day_key = day.isoformat()
+        if now.time() >= report_time and storage.reserve_report(channel_id, day_key):
+            try:
+                pages = report_pages(storage, channel_id, username, day, zone)
+                await send_report(bot, channel_id, pages)
+            except TelegramAPIError as error:
+                log.error("Автоматический отчёт %s требует проверки (%s)",
+                          day_key, type(error).__name__)
+            else:
+                storage.finish_report(channel_id, day_key)
+        await asyncio.sleep(30)

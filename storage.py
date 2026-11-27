@@ -1,0 +1,157 @@
+import sqlite3
+from pathlib import Path
+
+
+STATUS_NEW = "Не обработано"
+STATUS_ACTIVE = "В работе"
+STATUS_DONE = "Обработано"
+
+
+class Storage:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                confirmation TEXT NOT NULL UNIQUE,
+                channel_id INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                description TEXT NOT NULL,
+                media_kind TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message_id INTEGER,
+                published_at INTEGER,
+                caption_ready INTEGER NOT NULL DEFAULT 0,
+                posting TEXT NOT NULL DEFAULT 'pending',
+                UNIQUE (channel_id, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS reactions (
+                request_id INTEGER NOT NULL REFERENCES requests(id),
+                actor TEXT NOT NULL,
+                eyes INTEGER NOT NULL,
+                handshake INTEGER NOT NULL,
+                PRIMARY KEY (request_id, actor)
+            );
+            CREATE TABLE IF NOT EXISTS daily_reports (
+                channel_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                state TEXT NOT NULL,
+                PRIMARY KEY (channel_id, day)
+            );
+        """)
+
+    def reserve_request(self, confirmation, channel_id, category, description, media_kind, file_id):
+        with self.db:
+            cursor = self.db.execute(
+                """INSERT INTO requests
+                   (confirmation, channel_id, category, description, media_kind, file_id, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(confirmation) DO NOTHING""",
+                (confirmation, channel_id, category, description, media_kind, file_id, STATUS_NEW),
+            )
+            request = self.find_request(confirmation)
+            if cursor.rowcount:
+                return request, True
+            retry = self.db.execute(
+                "UPDATE requests SET posting = 'pending' WHERE id = ? AND posting = 'failed'",
+                (request["id"],),
+            )
+            return request, bool(retry.rowcount)
+
+    def find_request(self, confirmation):
+        return self.db.execute(
+            "SELECT * FROM requests WHERE confirmation = ?", (confirmation,)
+        ).fetchone()
+
+    def find_pending_publication(self, channel_id, request_id):
+        return self.db.execute(
+            "SELECT * FROM requests WHERE channel_id = ? AND id = ? AND posting = 'pending'",
+            (channel_id, request_id),
+        ).fetchone()
+
+    def fail_request(self, request_id):
+        with self.db:
+            self.db.execute("UPDATE requests SET posting = 'failed' WHERE id = ?", (request_id,))
+
+    def record_publication(self, request_id, message_id, published_at):
+        with self.db:
+            self.db.execute(
+                """UPDATE requests SET message_id = ?, published_at = ?, posting = 'published'
+                   WHERE id = ? AND posting = 'pending'""",
+                (message_id, published_at, request_id),
+            )
+
+    def unfinished_captions(self, channel_id):
+        return self.db.execute(
+            """SELECT * FROM requests WHERE channel_id = ?
+               AND posting = 'published' AND caption_ready = 0""",
+            (channel_id,),
+        ).fetchall()
+
+    def finish_caption(self, request_id):
+        with self.db:
+            self.db.execute("UPDATE requests SET caption_ready = 1 WHERE id = ?", (request_id,))
+
+    def record_reactions(self, channel_id, message_id, actor, eyes, handshake):
+        with self.db:
+            request = self.db.execute(
+                "SELECT id FROM requests WHERE channel_id = ? AND message_id = ?",
+                (channel_id, message_id),
+            ).fetchone()
+            if request is None:
+                return
+            request_id = request["id"]
+            if actor == "total":
+                self.db.execute("DELETE FROM reactions WHERE request_id = ?", (request_id,))
+            else:
+                # A named update carries the current actor's reactions, not a chat total.
+                self.db.execute(
+                    "DELETE FROM reactions WHERE request_id = ? AND actor = 'total'", (request_id,)
+                )
+            if eyes or handshake:
+                self.db.execute(
+                    """INSERT INTO reactions VALUES (?, ?, ?, ?)
+                       ON CONFLICT(request_id, actor) DO UPDATE
+                       SET eyes = excluded.eyes, handshake = excluded.handshake""",
+                    (request_id, actor, eyes, handshake),
+                )
+            else:
+                self.db.execute(
+                    "DELETE FROM reactions WHERE request_id = ? AND actor = ?", (request_id, actor)
+                )
+            totals = self.db.execute(
+                "SELECT MAX(eyes), MAX(handshake) FROM reactions WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            status = STATUS_NEW
+            if totals[1]:
+                status = STATUS_DONE
+            elif totals[0]:
+                status = STATUS_ACTIVE
+            self.db.execute("UPDATE requests SET status = ? WHERE id = ?", (status, request_id))
+
+    def requests_for_period(self, channel_id, start, end):
+        return self.db.execute(
+            """SELECT * FROM requests
+               WHERE channel_id = ? AND published_at >= ? AND published_at < ?
+               ORDER BY id""",
+            (channel_id, start, end),
+        ).fetchall()
+
+    def reserve_report(self, channel_id, day):
+        with self.db:
+            return bool(self.db.execute(
+                "INSERT OR IGNORE INTO daily_reports VALUES (?, ?, 'pending')", (channel_id, day)
+            ).rowcount)
+
+    def finish_report(self, channel_id, day):
+        with self.db:
+            self.db.execute(
+                "UPDATE daily_reports SET state = 'sent' WHERE channel_id = ? AND day = ?",
+                (channel_id, day),
+            )
