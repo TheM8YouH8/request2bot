@@ -42,11 +42,24 @@ from storage import Storage
 
 
 CATEGORIES = (
-    "Ачивки", "Главный экран", "Лента", "Авторизация", "Цифровой ассистент", "Профиль", "Другое",
+    "Лента (новости, офферы etc)",
+    "ИИ-ассистент (кнопка, услуги)",
+    "Уведомления и онгоинги",
+    "Сплеш скрин и фотогалерея",
+    "Платежи",
+    "Профиль и настройки",
+    "Ачивки",
+    "Авторизация",
+    "Госдоки и госкан",
+    "Семейный доступ",
+    "Другое",
 )
 NEW = "Новое обращение"
 REPORT = "Отчёт за сегодня"
-LIMIT = 850
+DESCRIPTION_LIMIT = 850
+CONTACT_LIMIT = 80
+CAPTION_LIMIT = 1024
+MAX_STORED_ID = 2**63 - 1
 MAX_ATTACHMENTS = 10
 EXTRA_ATTACHMENTS_HINT = (
     "Если нужно добавить больше фото или видео, после публикации прикрепите их "
@@ -59,6 +72,7 @@ log = logging.getLogger(__name__)
 class Form(StatesGroup):
     category = State()
     attachment = State()
+    contact = State()
     description = State()
     review = State()
 
@@ -91,11 +105,30 @@ def parse_report_admin_ids(raw):
     return admin_ids
 
 
-def request_caption(number, category, description, message_id=None):
-    text = f"Обращение № {number:04d}\nКатегория — {category}\nОписание — {description}"
+def request_details(category, description, contact):
+    text = f"Категория — {category}\nОписание — {description}"
+    if contact:
+        text += f"\nКонтакт — {contact}"
+    return text
+
+
+def request_caption(number, category, description, contact, message_id=None):
+    text = f"Обращение № {number:04d}\n{request_details(category, description, contact)}"
     if message_id is not None:
         text += f"\nID сообщения — {message_id}"
     return text
+
+
+def parse_contact(text):
+    value = " ".join((text or "").split())
+    if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{0,31}|[A-Za-z][A-Za-z0-9_]{4,31}", value):
+        return "@" + value.removeprefix("@")
+    words = value.split()
+    if (len(value) <= CONTACT_LIMIT and len(words) >= 2
+            and all(any(char.isalpha() for char in word) for word in words)
+            and all(char.isalpha() or char in " -‐‑'’." for char in value)):
+        return value
+    return None
 
 
 async def send_attachments(bot, target, attachments, caption, markup=None):
@@ -115,7 +148,7 @@ async def send_attachments(bot, target, attachments, caption, markup=None):
 
 async def complete_caption(bot, storage, request):
     caption = request_caption(
-        request["id"], request["category"], request["description"], request["message_id"],
+        request["id"], request["category"], request["description"], request["contact"], request["message_id"],
     )
     try:
         await bot.edit_message_caption(
@@ -193,9 +226,9 @@ def build_router(storage, channel_id, username, admin_ids, zone):
 
     @router.callback_query(Form.category, F.data.startswith("category:"))
     async def choose_category(callback: CallbackQuery, state: FSMContext):
-        match = re.fullmatch(r"category:([0-9a-f]{32}):([0-6])", callback.data)
+        match = re.fullmatch(r"category:([0-9a-f]{32}):([0-9]{1,2})", callback.data)
         draft = await state.get_data()
-        if not match or match[1] != draft["confirmation"]:
+        if not match or match[1] != draft["confirmation"] or int(match[2]) >= len(CATEGORIES):
             await callback.answer("Эта кнопка устарела.")
             return
         await callback.answer()
@@ -252,18 +285,37 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             await callback.answer("Сначала прикрепите хотя бы одно фото или видео.", show_alert=True)
             return
         await callback.answer()
-        await state.set_state(Form.description)
+        await state.set_state(Form.contact)
         await callback.message.answer(
-            f"Вложений добавлено: {count}. Опишите дефект. Что сделали, что произошло и чего ожидали?"
+            f"Вложений добавлено: {count}. Укажите Telegram-username "
+            "(например, @username) или напишите фамилию и имя. "
+            "Контакт будет виден в публичном посте после подтверждения."
         )
+
+    @router.message(Form.contact)
+    async def contact(message: Message, state: FSMContext):
+        value = parse_contact(message.text)
+        if value is None:
+            await message.answer(
+                f"Введите Telegram-username или фамилию и имя одним сообщением, до {CONTACT_LIMIT} символов."
+            )
+            return
+        await state.update_data(contact=value)
+        await state.set_state(Form.description)
+        await message.answer("Опишите дефект. Что сделали, что произошло и чего ожидали?")
 
     @router.message(Form.description)
     async def description(message: Message, state: FSMContext, bot: Bot):
         text = (message.text or "").strip()
-        if not text or len(text.encode("utf-16-le")) > 2 * LIMIT:
-            await message.answer(f"Пришлите описание текстом. Максимум — {LIMIT} символов.")
-            return
         draft = await state.get_data()
+        # Reserve room for both identifiers in the final public caption.
+        caption_without_description = request_caption(
+            MAX_STORED_ID, draft["category"], "", draft["contact"], MAX_STORED_ID,
+        )
+        limit = min(DESCRIPTION_LIMIT, CAPTION_LIMIT - len(caption_without_description.encode("utf-16-le")) // 2)
+        if not text or len(text.encode("utf-16-le")) > 2 * limit:
+            await message.answer(f"Пришлите описание текстом. Максимум — {limit} символов.")
+            return
         attachments = list(draft["attachments"].values())
         confirmation = draft["confirmation"]
         buttons = InlineKeyboardMarkup(inline_keyboard=[[
@@ -274,7 +326,8 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         try:
             await send_attachments(
                 bot, message.chat.id, attachments,
-                f"Категория — {draft['category']}\nОписание — {text}\n\nТекст и вложения будут опубликованы.",
+                request_details(draft["category"], text, draft["contact"])
+                + "\n\nТекст, контакт и вложения будут опубликованы.",
                 buttons if len(attachments) == 1 else None,
             )
         except TelegramBadRequest:
@@ -325,13 +378,14 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         await callback.answer()
         request, should_send = storage.reserve_request(
             key, channel_id, draft["category"], draft["description"], list(draft["attachments"].values()),
+            contact=draft["contact"],
         )
         if not should_send:
             return
         try:
             post = await send_attachments(
                 bot, channel_id, storage.attachments_for_request(request),
-                request_caption(request["id"], request["category"], request["description"]),
+                request_caption(request["id"], request["category"], request["description"], request["contact"]),
             )
         except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter, TelegramUnauthorizedError) as error:
             storage.fail_request(request["id"])
@@ -359,7 +413,7 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         request = storage.find_pending_publication(channel_id, int(match[1]))
         if request is None:
             return
-        expected = request_caption(request["id"], request["category"], request["description"])
+        expected = request_caption(request["id"], request["category"], request["description"], request["contact"])
         if post.caption == expected:
             storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
 

@@ -9,7 +9,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.types import Chat, Message, Update
 
-from bot import build_router, parse_report_admin_ids
+from bot import CATEGORIES, build_router, parse_report_admin_ids, request_caption
 from reports import report_pages
 from storage import STATUS_ACTIVE, STATUS_DONE, STATUS_NEW, Storage
 
@@ -99,8 +99,9 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session.calls[-1].text, f"Ваш Telegram ID — {USER}")
                 await message(text="Новое обращение")
                 buttons = session.calls[-1].reply_markup.inline_keyboard
-                self.assertEqual(len(buttons), 7)
-                await click(buttons[3][0].callback_data)
+                self.assertEqual([row[0].text for row in buttons], list(CATEGORIES))
+                self.assertEqual(len(buttons), 11)
+                await click(buttons[10][0].callback_data)
                 done_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
                 await click(done_button.callback_data)
                 self.assertTrue(session.calls[-1].show_alert)
@@ -117,6 +118,11 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     await message(photo=photo)
                 await click(done_button.callback_data)
+                self.assertIn("Контакт будет виден в публичном посте", session.calls[-1].text)
+                await message(text="12345")
+                self.assertIn("Введите Telegram-username", session.calls[-1].text)
+                contact = "Иванов Иван" if album else "@test_user"
+                await message(text="Иванов  Иван" if album else "test_user")
                 await message(text="Не открывается экран входа")
                 send_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
                 await click(send_button.callback_data)
@@ -127,6 +133,10 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(sends), 1)
                 edits = [call for call in session.calls if call.__api_method__ == "editMessageCaption"]
                 self.assertIn(f"ID сообщения — {edits[0].message_id}", edits[0].caption)
+                self.assertIn(f"Контакт — {contact}", edits[0].caption)
+                self.assertIn("Категория — Другое", edits[0].caption)
+                request = storage.requests_for_period(CHANNEL, NOW - 1, NOW + 1)[0]
+                self.assertEqual(request["contact"], contact)
                 if album:
                     public_album = sends[0]
                     private_album = next(call for call in session.calls
@@ -138,6 +148,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                              ("photo", "separate-photo")],
                         )
                         self.assertIn("Не открывается экран входа", call.media[0].caption)
+                        self.assertIn(f"Контакт — {contact}", call.media[0].caption)
                         self.assertTrue(all(item.caption is None for item in call.media[1:]))
                     self.assertEqual(edits[0].message_id, (session.calls.index(public_album) + 1) * 10)
 
@@ -158,6 +169,27 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 await message(text="/report")
                 self.assertIn("🤝 Обработано", session.calls[-1].text)
                 self.assertIn(f"https://t.me/test_channel/{edits[0].message_id}", session.calls[-1].text)
+
+    def test_existing_database_preserves_requests_without_contacts(self):
+        with ExitStack() as resources:
+            directory = resources.enter_context(tempfile.TemporaryDirectory())
+            path = Path(directory) / "bot.db"
+            old_storage = Storage(path)
+            try:
+                old_storage.reserve_request("old", CHANNEL, "Главный экран", "Описание", [("photo", "file")])
+                old_storage.db.execute("ALTER TABLE requests DROP COLUMN contact")
+            finally:
+                old_storage.db.close()
+
+            storage = Storage(path)
+            resources.callback(storage.db.close)
+            request = storage.find_request("old")
+            self.assertEqual(request["category"], "Главный экран")
+            self.assertIsNone(request["contact"])
+            self.assertEqual(
+                request_caption(request["id"], request["category"], request["description"], request["contact"]),
+                "Обращение № 0001\nКатегория — Главный экран\nОписание — Описание",
+            )
 
     def test_report_keeps_late_requests_and_splits_long_lists(self):
         storage = Storage(Path(":memory:"))

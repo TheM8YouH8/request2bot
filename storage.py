@@ -21,6 +21,7 @@ class Storage:
                 channel_id INTEGER NOT NULL,
                 category TEXT NOT NULL,
                 description TEXT NOT NULL,
+                contact TEXT,
                 media_kind TEXT NOT NULL,
                 file_id TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -51,16 +52,21 @@ class Storage:
                 PRIMARY KEY (channel_id, day)
             );
         """)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = self.db.execute("PRAGMA table_info(requests)")
+            if not any(column["name"] == "contact" for column in columns.fetchall()):
+                self.db.execute("ALTER TABLE requests ADD COLUMN contact TEXT")
 
-    def reserve_request(self, confirmation, channel_id, category, description, attachments):
+    def reserve_request(self, confirmation, channel_id, category, description, attachments, contact=None):
         media_kind, file_id = attachments[0]
         with self.db:
             cursor = self.db.execute(
                 """INSERT INTO requests
-                   (confirmation, channel_id, category, description, media_kind, file_id, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   (confirmation, channel_id, category, description, media_kind, file_id, status, contact)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(confirmation) DO NOTHING""",
-                (confirmation, channel_id, category, description, media_kind, file_id, STATUS_NEW),
+                (confirmation, channel_id, category, description, media_kind, file_id, STATUS_NEW, contact),
             )
             request = self.find_request(confirmation)
             if cursor.rowcount:
