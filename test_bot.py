@@ -9,7 +9,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.types import Chat, Message, Update
 
-from bot import build_router
+from bot import build_router, parse_report_admin_ids
 from reports import report_pages
 from storage import STATUS_ACTIVE, STATUS_DONE, STATUS_NEW, Storage
 
@@ -47,6 +47,13 @@ class RecordingSession(BaseSession):
 
 
 class BotFlowTest(unittest.IsolatedAsyncioTestCase):
+    def test_invalid_admin_ids_do_not_prevent_startup(self):
+        self.assertEqual(parse_report_admin_ids(""), set())
+        with self.assertLogs("bot", level="WARNING") as logs:
+            self.assertEqual(parse_report_admin_ids("@admin, 123 , 456, 123, 0"), {123, 456})
+        self.assertIn("REPORT_ADMIN_IDS", logs.output[0])
+        self.assertNotIn("@admin", logs.output[0])
+
     async def test_publish_reaction_and_admin_report(self):
         with ExitStack() as resources:
             directory = resources.enter_context(tempfile.TemporaryDirectory())
@@ -74,6 +81,8 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                     })
 
                 await message(text="/start")
+                await message(text="/id")
+                self.assertEqual(session.calls[-1].text, f"Ваш Telegram ID — {USER}")
                 await message(text="Новое обращение")
                 buttons = session.calls[-1].reply_markup.inline_keyboard
                 self.assertEqual(len(buttons), 7)

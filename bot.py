@@ -63,6 +63,27 @@ def menu(is_admin):
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
+def parse_report_admin_ids(raw):
+    admin_ids = set()
+    invalid_count = 0
+    for item in raw.split(","):
+        value = item.strip()
+        if not value:
+            continue
+        user_id = int(value) if re.fullmatch(r"[0-9]{1,16}", value) else 0
+        if user_id:
+            admin_ids.add(user_id)
+        else:
+            invalid_count += 1
+    if invalid_count:
+        log.warning(
+            "REPORT_ADMIN_IDS: пропущено некорректных значений — %s. "
+            "Укажите числовые Telegram ID через запятую. Свой ID можно узнать командой /id.",
+            invalid_count,
+        )
+    return admin_ids
+
+
 def request_caption(number, category, description, message_id=None):
     text = f"Обращение № {number:04d}\nКатегория — {category}\nОписание — {description}"
     if message_id is not None:
@@ -103,6 +124,10 @@ def build_router(storage, channel_id, username, admin_ids, zone):
     async def welcome(message: Message):
         await message.answer("Здесь можно сообщить о дефекте.",
                              reply_markup=menu(message.from_user.id in admin_ids))
+
+    @router.message(Command("id"))
+    async def own_id(message: Message):
+        await message.answer(f"Ваш Telegram ID — {message.from_user.id}")
 
     @router.message(Command("cancel"))
     async def cancel(message: Message, state: FSMContext):
@@ -309,6 +334,7 @@ async def main(check_only):
     channel = os.getenv("CHANNEL", "@epguleavrequest")
     if not token:
         raise SystemExit("Укажите BOT_TOKEN в окружении или в .env.")
+    admin_ids = parse_report_admin_ids(os.getenv("REPORT_ADMIN_IDS", ""))
     async with Bot(token) as bot:
         identity = await bot.get_me()
         chat = await bot.get_chat(channel)
@@ -335,7 +361,6 @@ async def main(check_only):
             missing = {"👀", "🤝"} - emoji
             if missing:
                 log.warning("В канале недоступны реакции для статусов: %s", " ".join(sorted(missing)))
-        admin_ids = {int(value) for value in os.getenv("REPORT_ADMIN_IDS", "").split(",") if value.strip()}
         zone = ZoneInfo(os.getenv("REPORT_TIME_ZONE", "Europe/Moscow"))
         report_time = time.fromisoformat(os.getenv("REPORT_TIME", "00:05"))
         storage = Storage(Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3")))
@@ -344,6 +369,7 @@ async def main(check_only):
         await bot.set_my_commands([
             BotCommand(command="start", description="Открыть меню"),
             BotCommand(command="new", description="Новое обращение"),
+            BotCommand(command="id", description="Мой Telegram ID"),
             BotCommand(command="cancel", description="Отменить заполнение"),
         ])
 
