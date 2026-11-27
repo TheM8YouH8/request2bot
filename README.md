@@ -2,7 +2,68 @@
 
 Бот собирает категорию, описание и один скриншот или видео. После подтверждения он публикует обращение в публичном канале и возвращает номер и ссылку.
 
-## Запуск
+## Развёртывание на Linux через Docker
+
+На сервере нужны Git, Docker Engine и плагин Docker Compose. Проверьте, что работают команды `docker info` и `docker compose version`. Бот получает сообщения через long polling. Серверу нужен исходящий HTTPS-доступ к `api.telegram.org`, а для сборки — доступ к Docker Hub и PyPI. Открывать входящие порты для бота не требуется. [Установка Docker Engine](https://docs.docker.com/engine/install/) · [Установка Compose](https://docs.docker.com/compose/install/linux/)
+
+### Первый запуск
+
+Склонируйте репозиторий и подготовьте файл настроек на сервере.
+
+```bash
+git clone --branch codex/initial-bot https://github.com/TheM8YouH8/request2bot.git
+cd request2bot
+install -m 600 .env.example .env
+nano .env
+```
+
+Укажите действующий токен в `BOT_TOKEN`. Для рабочего канала оставьте `CHANNEL=@epguleavrequest`. Для кнопки «Отчёт за сегодня» укажите числовые Telegram ID администраторов в `REPORT_ADMIN_IDS` через запятую. Настройки времени и часового пояса уже заданы в примере. В Compose база всегда хранится по пути `/app/data/bot.sqlite3` в отдельном томе `bot-data`.
+
+Соберите образ и проверьте подключение. Команда `--check` покажет права бота, привязку группы обсуждений, настройки реакций и наличие webhook. Она не публикует сообщения.
+
+```bash
+docker compose config --quiet
+docker compose build
+docker compose run --rm bot --check
+```
+
+Проверьте, что группа обсуждений подключена, в канале доступны 👀 и 🤝, а webhook выключен. Остановите другие экземпляры бота с тем же токеном и запустите контейнер.
+
+```bash
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100 bot
+```
+
+Откройте личный чат с ботом и нажмите `/start`. Если хотите сначала провести сквозную проверку, используйте отдельный тестовый канал в `CHANNEL` и выдайте боту права администратора в нём.
+
+### Обновление и резервная копия
+
+Чтобы обновить код, выполните в каталоге проекта:
+
+```bash
+git pull --ff-only
+docker compose up -d --build
+docker compose logs --tail=100 bot
+```
+
+Контейнер перезапускается автоматически после сбоя, а том сохраняет базу при пересборке. Команда `docker compose down -v` удаляет том вместе с базой.
+
+Для резервной копии на время остановите бота и скопируйте содержимое каталога базы из контейнера:
+
+```bash
+(
+  set -e
+  umask 077
+  backup_dir="$(mktemp -d "${HOME}/request2bot-backup.XXXXXXXX")"
+  docker compose stop bot
+  trap 'docker compose start bot' EXIT
+  docker compose cp bot:/app/data/. "$backup_dir/"
+  printf 'Копия базы: %s\n' "$backup_dir"
+)
+```
+
+## Локальный запуск в Windows
 
 Нужен Python 3.12 или новее. Из рабочей папки в PowerShell:
 

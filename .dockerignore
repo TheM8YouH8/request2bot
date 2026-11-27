@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!requirements.txt
+!bot.py
+!reports.py
+!storage.py
