@@ -25,6 +25,9 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
     KeyboardButton,
     Message,
     MessageReactionCountUpdated,
@@ -44,7 +47,7 @@ CATEGORIES = (
 NEW = "Новое обращение"
 REPORT = "Отчёт за сегодня"
 LIMIT = 850
-ALBUM_ERROR = "Пришлите один скриншот или одно видео отдельным сообщением."
+MAX_ATTACHMENTS = 10
 FILE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mkv"}
 log = logging.getLogger(__name__)
 
@@ -91,9 +94,19 @@ def request_caption(number, category, description, message_id=None):
     return text
 
 
-async def send_attachment(bot, target, kind, file_id, caption, markup=None):
-    send = {"photo": bot.send_photo, "video": bot.send_video, "document": bot.send_document}[kind]
-    return await send(target, file_id, caption=caption, reply_markup=markup)
+async def send_attachments(bot, target, attachments, caption, markup=None):
+    if len(attachments) == 1:
+        kind, file_id = attachments[0]
+        send = {"photo": bot.send_photo, "video": bot.send_video, "document": bot.send_document}[kind]
+        return await send(target, file_id, caption=caption, reply_markup=markup)
+
+    types = {"photo": InputMediaPhoto, "video": InputMediaVideo, "document": InputMediaDocument}
+    album = [
+        types[kind](media=file_id, caption=caption if index == 0 else None)
+        for index, (kind, file_id) in enumerate(attachments)
+    ]
+    posts = await bot.send_media_group(target, album)
+    return posts[0]
 
 
 async def complete_caption(bot, storage, request):
@@ -161,6 +174,19 @@ def build_router(storage, channel_id, username, admin_ids, zone):
     async def start_form(message: Message, state: FSMContext):
         await ask_category(message, state)
 
+    async def ask_attachments(message, state, confirmation):
+        await state.update_data(attachments={}, limit_reported=False)
+        await state.set_state(Form.attachment)
+        buttons = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Готово", callback_data=f"attachments_done:{confirmation}"),
+            InlineKeyboardButton(text="Очистить вложения", callback_data=f"attachments_clear:{confirmation}"),
+        ]])
+        await message.answer(
+            f"Пришлите до {MAX_ATTACHMENTS} фото или видео, по одному или альбомом. "
+            "Когда закончите, нажмите «Готово».",
+            reply_markup=buttons,
+        )
+
     @router.callback_query(Form.category, F.data.startswith("category:"))
     async def choose_category(callback: CallbackQuery, state: FSMContext):
         match = re.fullmatch(r"category:([0-9a-f]{32}):([0-6])", callback.data)
@@ -170,16 +196,10 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             return
         await callback.answer()
         await state.update_data(category=CATEGORIES[int(match[2])])
-        await state.set_state(Form.attachment)
-        await callback.message.answer("Пришлите один скриншот или одно видео.")
+        await ask_attachments(callback.message, state, draft["confirmation"])
 
     @router.message(Form.attachment)
     async def attachment(message: Message, state: FSMContext):
-        if message.media_group_id:
-            if (await state.get_data()).get("rejected_album") != message.media_group_id:
-                await state.update_data(rejected_album=message.media_group_id)
-                await message.answer(ALBUM_ERROR)
-            return
         if message.photo:
             kind, media = "photo", message.photo[-1]
         elif message.video:
@@ -187,11 +207,49 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         elif message.document and Path(message.document.file_name or "").suffix.lower() in FILE_SUFFIXES:
             kind, media = "document", message.document
         else:
-            await message.answer(ALBUM_ERROR)
+            await message.answer("Пришлите фото или видео. Когда закончите, нажмите «Готово».")
             return
-        await state.update_data(media_kind=kind, file_id=media.file_id)
+
+        draft = await state.get_data()
+        attachments = draft["attachments"]
+        if message.message_id in attachments:
+            return
+        if len(attachments) >= MAX_ATTACHMENTS:
+            if not draft["limit_reported"]:
+                await state.update_data(limit_reported=True)
+                await message.answer(f"Добавлено {MAX_ATTACHMENTS} вложений. Нажмите «Готово».")
+            return
+        if attachments:
+            first_kind, _ = next(iter(attachments.values()))
+            if (kind == "document") != (first_kind == "document"):
+                await message.answer(
+                    "Telegram объединяет файлы в отдельный альбом. Отправьте все вложения "
+                    "как фото и видео или все как файлы. Чтобы заменить уже добавленные, "
+                    "нажмите «Очистить вложения»."
+                )
+                return
+        await state.update_data(attachments={**attachments, message.message_id: (kind, media.file_id)})
+
+    @router.callback_query(Form.attachment, F.data.regexp(r"^attachments_(done|clear):[0-9a-f]{32}$"))
+    async def finish_attachments(callback: CallbackQuery, state: FSMContext):
+        action, confirmation = callback.data.split(":")
+        draft = await state.get_data()
+        if confirmation != draft.get("confirmation"):
+            await callback.answer("Эта кнопка устарела.")
+            return
+        if action == "attachments_clear":
+            await state.update_data(attachments={}, limit_reported=False)
+            await callback.answer("Вложения очищены. Пришлите новые фото или видео.")
+            return
+        count = len(draft["attachments"])
+        if not count:
+            await callback.answer("Сначала прикрепите хотя бы одно фото или видео.", show_alert=True)
+            return
+        await callback.answer()
         await state.set_state(Form.description)
-        await message.answer("Опишите дефект. Что сделали, что произошло и чего ожидали?")
+        await callback.message.answer(
+            f"Вложений добавлено: {count}. Опишите дефект. Что сделали, что произошло и чего ожидали?"
+        )
 
     @router.message(Form.description)
     async def description(message: Message, state: FSMContext, bot: Bot):
@@ -200,6 +258,7 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             await message.answer(f"Пришлите описание текстом. Максимум — {LIMIT} символов.")
             return
         draft = await state.get_data()
+        attachments = list(draft["attachments"].values())
         confirmation = draft["confirmation"]
         buttons = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Отправить", callback_data=f"send:{confirmation}"),
@@ -207,15 +266,17 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             InlineKeyboardButton(text="Отменить", callback_data=f"cancel:{confirmation}"),
         ]])
         try:
-            await send_attachment(
-                bot, message.chat.id, draft["media_kind"], draft["file_id"],
-                f"Категория — {draft['category']}\nОписание — {text}\n\nТекст и вложение будут опубликованы.",
-                buttons,
+            await send_attachments(
+                bot, message.chat.id, attachments,
+                f"Категория — {draft['category']}\nОписание — {text}\n\nТекст и вложения будут опубликованы.",
+                buttons if len(attachments) == 1 else None,
             )
         except TelegramBadRequest:
-            await state.set_state(Form.attachment)
-            await message.answer("Telegram не принял вложение. Пришлите другой скриншот или видео.")
+            await message.answer("Telegram не принял вложения. Пришлите фото или видео заново.")
+            await ask_attachments(message, state, confirmation)
             return
+        if len(attachments) > 1:
+            await message.answer("Опубликовать обращение?", reply_markup=buttons)
         await state.update_data(description=text)
         await state.set_state(Form.review)
 
@@ -257,13 +318,13 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             return
         await callback.answer()
         request, should_send = storage.reserve_request(
-            key, channel_id, draft["category"], draft["description"], draft["media_kind"], draft["file_id"],
+            key, channel_id, draft["category"], draft["description"], list(draft["attachments"].values()),
         )
         if not should_send:
             return
         try:
-            post = await send_attachment(
-                bot, channel_id, request["media_kind"], request["file_id"],
+            post = await send_attachments(
+                bot, channel_id, storage.attachments_for_request(request),
                 request_caption(request["id"], request["category"], request["description"]),
             )
         except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter, TelegramUnauthorizedError) as error:

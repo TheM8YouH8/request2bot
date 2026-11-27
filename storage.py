@@ -37,6 +37,13 @@ class Storage:
                 handshake INTEGER NOT NULL,
                 PRIMARY KEY (request_id, actor)
             );
+            CREATE TABLE IF NOT EXISTS request_attachments (
+                request_id INTEGER NOT NULL REFERENCES requests(id),
+                position INTEGER NOT NULL,
+                media_kind TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                PRIMARY KEY (request_id, position)
+            );
             CREATE TABLE IF NOT EXISTS daily_reports (
                 channel_id INTEGER NOT NULL,
                 day TEXT NOT NULL,
@@ -45,7 +52,8 @@ class Storage:
             );
         """)
 
-    def reserve_request(self, confirmation, channel_id, category, description, media_kind, file_id):
+    def reserve_request(self, confirmation, channel_id, category, description, attachments):
+        media_kind, file_id = attachments[0]
         with self.db:
             cursor = self.db.execute(
                 """INSERT INTO requests
@@ -56,12 +64,25 @@ class Storage:
             )
             request = self.find_request(confirmation)
             if cursor.rowcount:
+                self.db.executemany(
+                    "INSERT INTO request_attachments VALUES (?, ?, ?, ?)",
+                    ((request["id"], position, kind, media_id)
+                     for position, (kind, media_id) in enumerate(attachments[1:], start=1)),
+                )
                 return request, True
             retry = self.db.execute(
                 "UPDATE requests SET posting = 'pending' WHERE id = ? AND posting = 'failed'",
                 (request["id"],),
             )
             return request, bool(retry.rowcount)
+
+    def attachments_for_request(self, request):
+        # The first attachment also covers rows created before album support.
+        extra_attachments = self.db.execute(
+            "SELECT media_kind, file_id FROM request_attachments WHERE request_id = ? ORDER BY position",
+            (request["id"],),
+        )
+        return [(request["media_kind"], request["file_id"]), *map(tuple, extra_attachments)]
 
     def find_request(self, confirmation):
         return self.db.execute(

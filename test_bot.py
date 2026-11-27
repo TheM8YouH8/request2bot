@@ -38,6 +38,14 @@ class RecordingSession(BaseSession):
         name = method.__api_method__
         if name in {"answerCallbackQuery", "editMessageCaption"}:
             return True
+        if name == "sendMediaGroup":
+            return [
+                Message(
+                    message_id=len(self.calls) * 10 + index, date=NOW, media_group_id="outgoing-album",
+                    chat=Chat(id=method.chat_id, type="private" if method.chat_id == USER else "channel"),
+                )
+                for index in range(len(method.media))
+            ]
         if name in {"sendMessage", "sendPhoto", "sendVideo", "sendDocument"}:
             return Message(
                 message_id=len(self.calls), date=NOW,
@@ -55,6 +63,12 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("@admin", logs.output[0])
 
     async def test_publish_reaction_and_admin_report(self):
+        await self.check_publication(album=False)
+
+    async def test_publish_mixed_album_as_one_request(self):
+        await self.check_publication(album=True)
+
+    async def check_publication(self, album):
         with ExitStack() as resources:
             directory = resources.enter_context(tempfile.TemporaryDirectory())
             storage = Storage(Path(directory) / "bot.db")
@@ -87,18 +101,45 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 buttons = session.calls[-1].reply_markup.inline_keyboard
                 self.assertEqual(len(buttons), 7)
                 await click(buttons[3][0].callback_data)
-                await message(photo=[{
+                done_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
+                await click(done_button.callback_data)
+                self.assertTrue(session.calls[-1].show_alert)
+                photo = [{
                     "file_id": "test-photo", "file_unique_id": "unique", "width": 100, "height": 100,
-                }])
+                }]
+                if album:
+                    await message(photo=photo, media_group_id="incoming-album")
+                    await message(media_group_id="incoming-album", video={
+                        "file_id": "test-video", "file_unique_id": "unique-video",
+                        "width": 100, "height": 100, "duration": 1,
+                    })
+                    await message(photo=[dict(photo[0], file_id="separate-photo")])
+                else:
+                    await message(photo=photo)
+                await click(done_button.callback_data)
                 await message(text="Не открывается экран входа")
                 send_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
                 await click(send_button.callback_data)
                 await click(send_button.callback_data)
-                sends = [call for call in session.calls if call.__api_method__ == "sendPhoto"
+                expected_method = "sendMediaGroup" if album else "sendPhoto"
+                sends = [call for call in session.calls if call.__api_method__ == expected_method
                          and call.chat_id == CHANNEL]
                 self.assertEqual(len(sends), 1)
                 edits = [call for call in session.calls if call.__api_method__ == "editMessageCaption"]
                 self.assertIn(f"ID сообщения — {edits[0].message_id}", edits[0].caption)
+                if album:
+                    public_album = sends[0]
+                    private_album = next(call for call in session.calls
+                                         if call.__api_method__ == expected_method and call.chat_id == USER)
+                    for call in (private_album, public_album):
+                        self.assertEqual(
+                            [(item.type, item.media) for item in call.media],
+                            [("photo", "test-photo"), ("video", "test-video"),
+                             ("photo", "separate-photo")],
+                        )
+                        self.assertIn("Не открывается экран входа", call.media[0].caption)
+                        self.assertTrue(all(item.caption is None for item in call.media[1:]))
+                    self.assertEqual(edits[0].message_id, (session.calls.index(public_album) + 1) * 10)
 
                 async def react(*emoji):
                     await update(message_reaction_count={
@@ -124,7 +165,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         late = datetime(2026, 11, 27, 23, 59, 58, tzinfo=ZONE)
         for number in range(80):
             request, _ = storage.reserve_request(
-                str(number), CHANNEL, "Лента", "Текст " * 30, "photo", "file",
+                str(number), CHANNEL, "Лента", "Текст " * 30, [("photo", "file")],
             )
             storage.record_publication(request["id"], number + 1, int(late.timestamp()))
         pages = report_pages(storage, CHANNEL, "test_channel", late.date(), ZONE)
