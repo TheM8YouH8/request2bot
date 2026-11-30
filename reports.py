@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import LinkPreviewOptions
 
+from categories import routing_for_category
 from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED
 
 
@@ -20,13 +21,16 @@ GROUPS = (
 def report_pages(storage, channel_id, username, day, zone):
     start = datetime.combine(day, time.min, zone).timestamp()
     end = datetime.combine(day + timedelta(days=1), time.min, zone).timestamp()
-    requests = storage.requests_for_period(channel_id, start, end)
+    requests = storage.requests_for_period(channel_id, start, end, include_backlog=True)
     title = f"Отчёт за {day:%d.%m.%Y}"
     totals = " · ".join(
         f"{icon} {sum(row['status'] == status for row in requests)}"
         for status, icon in GROUPS
     )
     header = f"{title}\nВсего: {len(requests)} · {totals}"
+    day_total = sum(start <= row["published_at"] < end for row in requests)
+    if day_total != len(requests):
+        header += f"\nЗа день: {day_total}"
     if not requests:
         return [header + "\n\nЗа этот день обращений пока нет."]
 
@@ -36,13 +40,23 @@ def report_pages(storage, channel_id, username, day, zone):
         if not rows:
             continue
         heading = f"{icon} {status}"
+        footer = ""
+        if status == STATUS_NEW:
+            heading += " (за всё время)"
+            assignees = dict.fromkeys(
+                assignee for row in rows if (assignee := routing_for_category(row["category"])[1])
+            )
+            if assignees:
+                footer = "\n\nОтветственные — " + ", ".join(assignees)
         section = f"\n\n{heading}"
-        for row in rows:
+        for index, row in enumerate(rows):
             summary = " ".join(row["description"].split())
             if len(summary) > 100:
                 summary = summary[:97] + "…"
             line = (f"\n№ {row['id']:04d} · {row['category']} — {summary}"
                     f"\nhttps://t.me/{username}/{row['message_id']}")
+            if index == len(rows) - 1:
+                line += footer
             # Leave room for a section heading and keep well below Telegram's limit.
             if len((pages[-1] + section + line).encode("utf-16-le")) > 7200:
                 pages.append(f"{title} (продолжение)\n\n{heading}")

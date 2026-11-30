@@ -2,5 +2,6 @@
 !Dockerfile
 !requirements.txt
 !bot.py
+!categories.py
 !reports.py
 !storage.py

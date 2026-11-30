@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -10,7 +10,8 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.types import Chat, Message, Update
 
-from bot import CATEGORIES, CONTENT_PROMPT, build_router, parse_report_admin_ids, request_caption
+from bot import CONTENT_PROMPT, build_router, parse_report_admin_ids, request_caption
+from categories import CATEGORIES
 from reports import report_pages
 from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED, Storage
 
@@ -273,6 +274,44 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 "Обращение № 0001\nКатегория — Главный экран\nОписание — Описание",
             )
 
+    def test_report_includes_unprocessed_backlog_and_lists_unique_assignees(self):
+        storage = Storage(Path(":memory:"))
+        self.addCleanup(storage.db.close)
+        day = datetime(2026, 11, 30, 12, tzinfo=ZONE)
+        previous_day = day - timedelta(days=1)
+
+        cases = (
+            (10, "Авторизация", previous_day, False, CHANNEL),
+            (11, "Госдоки и госкан", day, False, CHANNEL),
+            (12, "Платежи", previous_day, False, CHANNEL),
+            (13, "Семейный доступ", day, True, CHANNEL),
+            (14, "Профиль и настройки", previous_day, True, CHANNEL),
+            (15, "Центр уведомлений", day, False, CHANNEL - 1),
+        )
+        for message_id, category, published_at, viewed, channel_id in cases:
+            request, _ = storage.reserve_request(str(message_id), channel_id, category, "Описание", [])
+            storage.record_publication(request["id"], message_id, int(published_at.timestamp()))
+            if viewed:
+                storage.record_reactions(channel_id, message_id, "total", True, False, False)
+        storage.reserve_request("pending", CHANNEL, "Другое", "Не опубликовано", [])
+
+        report = "\n".join(report_pages(storage, CHANNEL, "test_channel", day.date(), ZONE))
+        self.assertIn("Всего: 4 · ⚪ 3 · 👀 1 · ✍️ 0 · 🤝 0\nЗа день: 2", report)
+        backlog, viewed = report.split("👀 Просмотрено", 1)
+        self.assertIn("⚪ Не обработано (за всё время)", backlog)
+        for message_id in (10, 11, 12):
+            self.assertEqual(backlog.count(f"https://t.me/test_channel/{message_id}"), 1)
+        self.assertTrue(backlog.rstrip().endswith("Ответственные — @oks_asachenko, @ya_rouse_love"))
+        self.assertIn("https://t.me/test_channel/13", viewed)
+        for message_id in (14, 15):
+            self.assertNotIn(f"https://t.me/test_channel/{message_id}", report)
+        self.assertNotIn("Не опубликовано", report)
+
+        next_day = day.date() + timedelta(days=1)
+        backlog_only = "\n".join(report_pages(storage, CHANNEL, "test_channel", next_day, ZONE))
+        self.assertIn("Всего: 3 · ⚪ 3 · 👀 0 · ✍️ 0 · 🤝 0\nЗа день: 0", backlog_only)
+        self.assertIn("Ответственные — @oks_asachenko, @ya_rouse_love", backlog_only)
+
     def test_report_keeps_late_requests_and_splits_long_lists(self):
         storage = Storage(Path(":memory:"))
         self.addCleanup(storage.db.close)
@@ -287,5 +326,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(len(page.encode("utf-16-le")) <= 8192 for page in pages))
         self.assertIn("Всего: 80", pages[0])
         self.assertIn("https://t.me/test_channel/80", pages[-1])
+        self.assertTrue(pages[-1].endswith("Ответственные — @annrogozhina"))
+        self.assertEqual("\n".join(pages).count("Ответственные —"), 1)
         self.assertTrue(storage.reserve_report(CHANNEL, late.date().isoformat()))
         self.assertFalse(storage.reserve_report(CHANNEL, late.date().isoformat()))

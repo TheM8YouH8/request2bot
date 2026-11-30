@@ -174,12 +174,13 @@ class Storage:
                 status = STATUS_VIEWED
             self.db.execute("UPDATE requests SET status = ? WHERE id = ?", (status, request_id))
 
-    def requests_for_period(self, channel_id, start, end):
+    def requests_for_period(self, channel_id, start, end, *, include_backlog=False):
         return self.db.execute(
             """SELECT * FROM requests
-               WHERE channel_id = ? AND published_at >= ? AND published_at < ?
+               WHERE channel_id = ? AND message_id IS NOT NULL AND published_at IS NOT NULL
+                 AND ((published_at >= ? AND published_at < ?) OR (? AND status = ?))
                ORDER BY id""",
-            (channel_id, start, end),
+            (channel_id, start, end, include_backlog, STATUS_NEW),
         ).fetchall()
 
     def reserve_report(self, channel_id, day):

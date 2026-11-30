@@ -37,30 +37,11 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
+from categories import CATEGORIES, routing_for_category
 from reports import report_pages, run_schedule, send_report
 from storage import Storage
 
 
-CATEGORY_ROUTING = {
-    "Лента (новости, онгоини, офферы etc)": ("#лента", "@annrogozhina"),
-    "ИИ-ассистент (кнопка, услуги, каталог жизненных ситуаций)": ("#ии_ассистент", "@serjhzz"),
-    "Центр уведомлений": ("#уведомления_и_онгоины", "@serjhzz"),
-    "Сплеш скрин и фотогалерея": ("#сплеш_и_фотогалерея", "@annrogozhina"),
-    "Платежи": ("#платежи", "@ya_rouse_love"),
-    "Профиль и настройки": ("#профиль_и_настройки", "@yonjioo"),
-    "Ачивки": ("#ачивки", "@oks_asachenko"),
-    "Авторизация (биометрия и аватары)": ("#авторизация", "@oks_asachenko"),
-    "Госдоки и госкан": ("#госдоки_и_госкан", "@oks_asachenko"),
-    "Семейный доступ": ("#семейный_доступ", "@dim345"),
-    "Другое": ("#другое", "@ya_rouse_love"),
-}
-LEGACY_CATEGORY_TAGS = {
-    "Лента (новости, офферы etc)": "#лента",
-    "ИИ-ассистент (кнопка, услуги)": "#ии_ассистент",
-    "Уведомления и онгоинги": "#уведомления_и_онгоины",
-    "Авторизация": "#авторизация",
-}
-CATEGORIES = tuple(CATEGORY_ROUTING)
 NEW = "Новое обращение"
 REPORT = "Отчёт за сегодня"
 DESCRIPTION_LIMIT = 850
@@ -119,10 +100,6 @@ def request_details(category, description, contact, assignee=None):
     if assignee:
         text += f"\nОтветственный — {assignee}"
     return text
-
-
-def routing_for_category(category):
-    return CATEGORY_ROUTING.get(category, (LEGACY_CATEGORY_TAGS.get(category), None))
 
 
 def request_caption(number, category, description, contact, message_id=None, *, include_assignee=True):
@@ -307,7 +284,7 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         ]])
         await state.update_data(description=text, contact=contact, attachments=attachments)
         await state.set_state(Form.review)
-        _, assignee = CATEGORY_ROUTING[draft["category"]]
+        _, assignee = routing_for_category(draft["category"])
         try:
             await send_content(
                 bot, message.chat.id, attachments,
