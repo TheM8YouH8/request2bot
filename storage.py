@@ -59,7 +59,7 @@ class Storage:
                 self.db.execute("ALTER TABLE requests ADD COLUMN contact TEXT")
 
     def reserve_request(self, confirmation, channel_id, category, description, attachments, contact=None):
-        media_kind, file_id = attachments[0]
+        media_kind, file_id = attachments[0] if attachments else ("text", "")
         with self.db:
             cursor = self.db.execute(
                 """INSERT INTO requests
@@ -83,6 +83,8 @@ class Storage:
             return request, bool(retry.rowcount)
 
     def attachments_for_request(self, request):
+        if request["media_kind"] == "text":
+            return []
         # The first attachment also covers rows created before album support.
         extra_attachments = self.db.execute(
             "SELECT media_kind, file_id FROM request_attachments WHERE request_id = ? ORDER BY position",

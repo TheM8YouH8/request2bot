@@ -41,39 +41,40 @@ from reports import report_pages, run_schedule, send_report
 from storage import Storage
 
 
-CATEGORIES = (
-    "Лента (новости, офферы etc)",
-    "ИИ-ассистент (кнопка, услуги)",
-    "Уведомления и онгоинги",
-    "Сплеш скрин и фотогалерея",
-    "Платежи",
-    "Профиль и настройки",
-    "Ачивки",
-    "Авторизация",
-    "Госдоки и госкан",
-    "Семейный доступ",
-    "Другое",
-)
+CATEGORY_TAGS = {
+    "Лента (новости, офферы etc)": "#лента",
+    "ИИ-ассистент (кнопка, услуги)": "#ии_ассистент",
+    "Уведомления и онгоинги": "#уведомления_и_онгоины",
+    "Сплеш скрин и фотогалерея": "#сплеш_и_фотогалерея",
+    "Платежи": "#платежи",
+    "Профиль и настройки": "#профиль_и_настройки",
+    "Ачивки": "#ачивки",
+    "Авторизация": "#авторизация",
+    "Госдоки и госкан": "#госдоки_и_госкан",
+    "Семейный доступ": "#семейный_доступ",
+    "Другое": "#другое",
+}
+CATEGORIES = tuple(CATEGORY_TAGS)
 NEW = "Новое обращение"
 REPORT = "Отчёт за сегодня"
 DESCRIPTION_LIMIT = 850
-CONTACT_LIMIT = 80
 CAPTION_LIMIT = 1024
 MAX_STORED_ID = 2**63 - 1
 MAX_ATTACHMENTS = 10
-EXTRA_ATTACHMENTS_HINT = (
-    "Если нужно добавить больше фото или видео, после публикации прикрепите их "
-    "в комментариях к посту в группе обсуждений."
+CONTENT_PROMPT = (
+    "Опишите проблему. При необходимости приложите скриншоты или видео. "
+    "В одном сообщении допустимы либо только фото, либо только видео. "
+    "При необходимости приложить и то, и другое, дополнительные материалы "
+    "можно прикрепить в комментарии к обращению."
 )
-FILE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mkv"}
+PHOTO_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv"}
 log = logging.getLogger(__name__)
 
 
 class Form(StatesGroup):
     category = State()
-    attachment = State()
-    contact = State()
-    description = State()
+    content = State()
     review = State()
 
 
@@ -116,22 +117,28 @@ def request_caption(number, category, description, contact, message_id=None):
     text = f"Обращение № {number:04d}\n{request_details(category, description, contact)}"
     if message_id is not None:
         text += f"\nID сообщения — {message_id}"
+    if tag := CATEGORY_TAGS.get(category):
+        text += f"\n\n{tag}"
     return text
 
 
-def parse_contact(text):
-    value = " ".join((text or "").split())
-    if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{0,31}|[A-Za-z][A-Za-z0-9_]{4,31}", value):
-        return "@" + value.removeprefix("@")
-    words = value.split()
-    if (len(value) <= CONTACT_LIMIT and len(words) >= 2
-            and all(any(char.isalpha() for char in word) for word in words)
-            and all(char.isalpha() or char in " -‐‑'’." for char in value)):
-        return value
+def media_attachment(message):
+    if message.photo:
+        return "photo", "photo", message.photo[-1].file_id
+    if message.video:
+        return "video", "video", message.video.file_id
+    if message.document:
+        suffix = Path(message.document.file_name or "").suffix.lower()
+        if suffix in PHOTO_SUFFIXES:
+            return "photo", "document", message.document.file_id
+        if suffix in VIDEO_SUFFIXES:
+            return "video", "document", message.document.file_id
     return None
 
 
-async def send_attachments(bot, target, attachments, caption, markup=None):
+async def send_content(bot, target, attachments, caption, markup=None):
+    if not attachments:
+        return await bot.send_message(target, caption, reply_markup=markup)
     if len(attachments) == 1:
         kind, file_id = attachments[0]
         send = {"photo": bot.send_photo, "video": bot.send_video, "document": bot.send_document}[kind]
@@ -146,14 +153,22 @@ async def send_attachments(bot, target, attachments, caption, markup=None):
     return posts[0]
 
 
-async def complete_caption(bot, storage, request):
+async def complete_post(bot, storage, request):
     caption = request_caption(
         request["id"], request["category"], request["description"], request["contact"], request["message_id"],
     )
     try:
-        await bot.edit_message_caption(
-            chat_id=request["channel_id"], message_id=request["message_id"], caption=caption,
-        )
+        if request["media_kind"] == "text":
+            await bot.edit_message_text(
+                caption, chat_id=request["channel_id"], message_id=request["message_id"],
+            )
+        else:
+            # Old requests could use the entire media caption before hashtags were added.
+            if len(caption.encode("utf-16-le")) > 2 * CAPTION_LIMIT and request["category"] in CATEGORY_TAGS:
+                caption = caption.removesuffix(f"\n\n{CATEGORY_TAGS[request['category']]}")
+            await bot.edit_message_caption(
+                chat_id=request["channel_id"], message_id=request["message_id"], caption=caption,
+            )
     except TelegramBadRequest as error:
         if "message is not modified" not in error.message.lower():
             log.warning("Не удалось обновить подпись обращения № %s", request["id"])
@@ -165,10 +180,22 @@ async def complete_caption(bot, storage, request):
     storage.finish_caption(request["id"])
 
 
-def build_router(storage, channel_id, username, admin_ids, zone):
+def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0):
     router = Router()
     router.message.filter(F.chat.type == "private")
     router.callback_query.filter(F.message.chat.type == "private")
+    album_tasks = {}
+
+    def cancel_album(chat_id):
+        if task := album_tasks.pop(chat_id, None):
+            task.cancel()
+
+    @router.shutdown()
+    async def stop_albums():
+        tasks = list(album_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @router.message(CommandStart())
     async def welcome(message: Message):
@@ -181,6 +208,7 @@ def build_router(storage, channel_id, username, admin_ids, zone):
 
     @router.message(Command("cancel"))
     async def cancel(message: Message, state: FSMContext):
+        cancel_album(message.chat.id)
         await state.clear()
         await message.answer("Заполнение отменено.",
                              reply_markup=menu(message.from_user.id in admin_ids))
@@ -196,6 +224,7 @@ def build_router(storage, channel_id, username, admin_ids, zone):
                           report_pages(storage, channel_id, username, now.date(), zone))
 
     async def ask_category(message, state):
+        cancel_album(message.chat.id)
         confirmation = uuid4().hex
         await state.set_state(Form.category)
         await state.set_data({"confirmation": confirmation})
@@ -211,19 +240,6 @@ def build_router(storage, channel_id, username, admin_ids, zone):
     async def start_form(message: Message, state: FSMContext):
         await ask_category(message, state)
 
-    async def ask_attachments(message, state, confirmation):
-        await state.update_data(attachments={}, limit_reported=False)
-        await state.set_state(Form.attachment)
-        buttons = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Готово", callback_data=f"attachments_done:{confirmation}"),
-            InlineKeyboardButton(text="Очистить вложения", callback_data=f"attachments_clear:{confirmation}"),
-        ]])
-        await message.answer(
-            f"Пришлите до {MAX_ATTACHMENTS} фото или видео, по одному или альбомом. "
-            f"Когда закончите, нажмите «Готово».\n\n{EXTRA_ATTACHMENTS_HINT}",
-            reply_markup=buttons,
-        )
-
     @router.callback_query(Form.category, F.data.startswith("category:"))
     async def choose_category(callback: CallbackQuery, state: FSMContext):
         match = re.fullmatch(r"category:([0-9a-f]{32}):([0-9]{1,2})", callback.data)
@@ -233,111 +249,99 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             return
         await callback.answer()
         await state.update_data(category=CATEGORIES[int(match[2])])
-        await ask_attachments(callback.message, state, draft["confirmation"])
+        await state.set_state(Form.content)
+        await callback.message.answer(CONTENT_PROMPT)
 
-    @router.message(Form.attachment)
-    async def attachment(message: Message, state: FSMContext):
-        if message.photo:
-            kind, media = "photo", message.photo[-1]
-        elif message.video:
-            kind, media = "video", message.video
-        elif message.document and Path(message.document.file_name or "").suffix.lower() in FILE_SUFFIXES:
-            kind, media = "document", message.document
-        else:
-            await message.answer("Пришлите фото или видео. Когда закончите, нажмите «Готово».")
-            return
-
+    async def preview(message, state, bot):
         draft = await state.get_data()
-        attachments = draft["attachments"]
-        if message.message_id in attachments:
-            return
-        if len(attachments) >= MAX_ATTACHMENTS:
-            if not draft["limit_reported"]:
-                await state.update_data(limit_reported=True)
-                await message.answer(
-                    f"Добавлено {MAX_ATTACHMENTS} вложений. Нажмите «Готово».\n\n{EXTRA_ATTACHMENTS_HINT}"
-                )
-            return
-        if attachments:
-            first_kind, _ = next(iter(attachments.values()))
-            if (kind == "document") != (first_kind == "document"):
-                await message.answer(
-                    "Telegram объединяет файлы в отдельный альбом. Отправьте все вложения "
-                    "как фото и видео или все как файлы. Чтобы заменить уже добавленные, "
-                    "нажмите «Очистить вложения»."
-                )
-                return
-        await state.update_data(attachments={**attachments, message.message_id: (kind, media.file_id)})
-
-    @router.callback_query(Form.attachment, F.data.regexp(r"^attachments_(done|clear):[0-9a-f]{32}$"))
-    async def finish_attachments(callback: CallbackQuery, state: FSMContext):
-        action, confirmation = callback.data.split(":")
-        draft = await state.get_data()
-        if confirmation != draft.get("confirmation"):
-            await callback.answer("Эта кнопка устарела.")
-            return
-        if action == "attachments_clear":
-            await state.update_data(attachments={}, limit_reported=False)
-            await callback.answer("Вложения очищены. Пришлите новые фото или видео.")
-            return
-        count = len(draft["attachments"])
-        if not count:
-            await callback.answer("Сначала прикрепите хотя бы одно фото или видео.", show_alert=True)
-            return
-        await callback.answer()
-        await state.set_state(Form.contact)
-        await callback.message.answer(
-            f"Вложений добавлено: {count}. Укажите Telegram-username "
-            "(например, @username) или напишите фамилию и имя. "
-            "Контакт будет виден в публичном посте после подтверждения."
-        )
-
-    @router.message(Form.contact)
-    async def contact(message: Message, state: FSMContext):
-        value = parse_contact(message.text)
-        if value is None:
+        parts = sorted(draft.get("media", {}).values(), key=lambda part: part.message_id)
+        attachments = [media_attachment(part) for part in parts]
+        if (len(parts) > MAX_ATTACHMENTS or any(item is None for item in attachments)
+                or len({item[0] for item in attachments}) > 1
+                or len({kind == "document" for _, kind, _ in attachments}) > 1):
+            await state.update_data(media={}, media_group_id=None)
             await message.answer(
-                f"Введите Telegram-username или фамилию и имя одним сообщением, до {CONTACT_LIMIT} символов."
+                f"Пришлите описание и до {MAX_ATTACHMENTS} вложений одного типа.\n\n{CONTENT_PROMPT}"
             )
             return
-        await state.update_data(contact=value)
-        await state.set_state(Form.description)
-        await message.answer("Опишите дефект. Что сделали, что произошло и чего ожидали?")
-
-    @router.message(Form.description)
-    async def description(message: Message, state: FSMContext, bot: Bot):
-        text = (message.text or "").strip()
-        draft = await state.get_data()
-        # Reserve room for both identifiers in the final public caption.
-        caption_without_description = request_caption(
-            MAX_STORED_ID, draft["category"], "", draft["contact"], MAX_STORED_ID,
+        text = draft.get("description") or "\n\n".join(
+            part.caption.strip() for part in parts if part.caption and part.caption.strip()
         )
-        limit = min(DESCRIPTION_LIMIT, CAPTION_LIMIT - len(caption_without_description.encode("utf-16-le")) // 2)
-        if not text or len(text.encode("utf-16-le")) > 2 * limit:
-            await message.answer(f"Пришлите описание текстом. Максимум — {limit} символов.")
+        if not text:
+            await message.answer("Добавьте описание проблемы текстом.")
             return
-        attachments = list(draft["attachments"].values())
+        user = message.from_user
+        contact = f"@{user.username}" if user.username else user.full_name
+        limit = DESCRIPTION_LIMIT
+        if attachments:
+            # Reserve room for the profile, both identifiers, and the hashtag.
+            overhead = request_caption(MAX_STORED_ID, draft["category"], "", contact, MAX_STORED_ID)
+            limit = min(limit, CAPTION_LIMIT - len(overhead.encode("utf-16-le")) // 2)
+        if len(text.encode("utf-16-le")) > 2 * limit:
+            await message.answer(f"Сократите описание до {limit} символов и отправьте его текстом.")
+            return
+        attachments = [(kind, file_id) for _, kind, file_id in attachments]
         confirmation = draft["confirmation"]
         buttons = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Отправить", callback_data=f"send:{confirmation}"),
             InlineKeyboardButton(text="Исправить", callback_data=f"edit:{confirmation}"),
             InlineKeyboardButton(text="Отменить", callback_data=f"cancel:{confirmation}"),
         ]])
-        try:
-            await send_attachments(
-                bot, message.chat.id, attachments,
-                request_details(draft["category"], text, draft["contact"])
-                + "\n\nТекст, контакт и вложения будут опубликованы.",
-                buttons if len(attachments) == 1 else None,
-            )
-        except TelegramBadRequest:
-            await message.answer("Telegram не принял вложения. Пришлите фото или видео заново.")
-            await ask_attachments(message, state, confirmation)
-            return
-        if len(attachments) > 1:
-            await message.answer("Опубликовать обращение?", reply_markup=buttons)
-        await state.update_data(description=text)
+        await state.update_data(description=text, contact=contact, attachments=attachments)
         await state.set_state(Form.review)
+        try:
+            await send_content(
+                bot, message.chat.id, attachments,
+                request_details(draft["category"], text, contact) + "\n\nДанные будут опубликованы.",
+                buttons if len(attachments) <= 1 else None,
+            )
+            if len(attachments) > 1:
+                await message.answer("Опубликовать обращение?", reply_markup=buttons)
+        except TelegramAPIError as error:
+            log.warning("Не удалось показать предпросмотр (%s)", type(error).__name__)
+            if (await state.get_data()).get("confirmation") == confirmation:
+                await state.update_data(confirmation=uuid4().hex, media={}, media_group_id=None, description=None)
+                await state.set_state(Form.content)
+                await message.answer("Не удалось показать предпросмотр. Пришлите описание и вложения заново.")
+
+    async def finish_album(message, state, bot):
+        try:
+            await asyncio.sleep(album_delay)
+            if album_tasks.get(message.chat.id) is not asyncio.current_task():
+                return
+            album_tasks.pop(message.chat.id)
+            if await state.get_state() == Form.content.state:
+                await preview(message, state, bot)
+        except TelegramAPIError as error:
+            log.warning("Не удалось обработать альбом (%s)", type(error).__name__)
+        finally:
+            if album_tasks.get(message.chat.id) is asyncio.current_task():
+                album_tasks.pop(message.chat.id)
+
+    @router.message(Form.content)
+    async def receive_content(message: Message, state: FSMContext, bot: Bot):
+        if message.text:
+            await state.update_data(description=message.text.strip())
+            if message.chat.id not in album_tasks:
+                await preview(message, state, bot)
+            return
+
+        group_id = message.media_group_id
+        if group_id is None and media_attachment(message) is None:
+            await message.answer(CONTENT_PROMPT)
+            return
+        cancel_album(message.chat.id)
+        draft = await state.get_data()
+        same_album = group_id is not None and group_id == draft.get("media_group_id")
+        media = draft.get("media", {}) if same_album else {}
+        await state.update_data(
+            media={**media, message.message_id: message}, media_group_id=group_id,
+            description=draft.get("description") if same_album else None,
+        )
+        if group_id is None:
+            await preview(message, state, bot)
+        else:
+            album_tasks[message.chat.id] = asyncio.create_task(finish_album(message, state, bot))
 
     @router.callback_query(Form.review, F.data.regexp(r"^(edit|cancel):[0-9a-f]{32}$"))
     async def revise(callback: CallbackQuery, state: FSMContext):
@@ -377,13 +381,13 @@ def build_router(storage, channel_id, username, admin_ids, zone):
             return
         await callback.answer()
         request, should_send = storage.reserve_request(
-            key, channel_id, draft["category"], draft["description"], list(draft["attachments"].values()),
+            key, channel_id, draft["category"], draft["description"], draft["attachments"],
             contact=draft["contact"],
         )
         if not should_send:
             return
         try:
-            post = await send_attachments(
+            post = await send_content(
                 bot, channel_id, storage.attachments_for_request(request),
                 request_caption(request["id"], request["category"], request["description"], request["contact"]),
             )
@@ -402,19 +406,22 @@ def build_router(storage, channel_id, username, admin_ids, zone):
         storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
         request = storage.find_request(key)
         await state.clear()
-        await complete_caption(bot, storage, request)
+        await complete_post(bot, storage, request)
         await acknowledge(callback.message, request)
 
     @router.channel_post(F.chat.id == channel_id)
     async def reconcile_post(post: Message):
-        match = re.match(r"^Обращение № (\d{4,})\n", post.caption or "")
+        body = post.caption or post.text or ""
+        match = re.match(r"^Обращение № (\d{4,})\n", body)
         if match is None:
             return
         request = storage.find_pending_publication(channel_id, int(match[1]))
         if request is None:
             return
         expected = request_caption(request["id"], request["category"], request["description"], request["contact"])
-        if post.caption == expected:
+        tag = CATEGORY_TAGS.get(request["category"])
+        # Pending posts sent by older versions do not have a category hashtag.
+        if body == expected or (tag and body == expected.removesuffix(f"\n\n{tag}")):
             storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
 
     @router.message_reaction(F.chat.id == channel_id)
@@ -496,7 +503,7 @@ async def main(check_only):
 
         async def repair_captions():
             for request in storage.unfinished_captions(chat.id):
-                await complete_caption(bot, storage, request)
+                await complete_post(bot, storage, request)
 
         schedule = asyncio.create_task(
             run_schedule(bot, storage, chat.id, chat.username, report_time, zone, repair_captions)
