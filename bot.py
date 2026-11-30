@@ -41,20 +41,26 @@ from reports import report_pages, run_schedule, send_report
 from storage import Storage
 
 
-CATEGORY_TAGS = {
+CATEGORY_ROUTING = {
+    "Лента (новости, онгоини, офферы etc)": ("#лента", "@annrogozhina"),
+    "ИИ-ассистент (кнопка, услуги, каталог жизненных ситуаций)": ("#ии_ассистент", "@serjhzz"),
+    "Центр уведомлений": ("#уведомления_и_онгоины", "@serjhzz"),
+    "Сплеш скрин и фотогалерея": ("#сплеш_и_фотогалерея", "@annrogozhina"),
+    "Платежи": ("#платежи", "@ya_rouse_love"),
+    "Профиль и настройки": ("#профиль_и_настройки", "@yonjioo"),
+    "Ачивки": ("#ачивки", "@oks_asachenko"),
+    "Авторизация (биометрия и аватары)": ("#авторизация", "@oks_asachenko"),
+    "Госдоки и госкан": ("#госдоки_и_госкан", "@oks_asachenko"),
+    "Семейный доступ": ("#семейный_доступ", "@dim345"),
+    "Другое": ("#другое", "@ya_rouse_love"),
+}
+LEGACY_CATEGORY_TAGS = {
     "Лента (новости, офферы etc)": "#лента",
     "ИИ-ассистент (кнопка, услуги)": "#ии_ассистент",
     "Уведомления и онгоинги": "#уведомления_и_онгоины",
-    "Сплеш скрин и фотогалерея": "#сплеш_и_фотогалерея",
-    "Платежи": "#платежи",
-    "Профиль и настройки": "#профиль_и_настройки",
-    "Ачивки": "#ачивки",
     "Авторизация": "#авторизация",
-    "Госдоки и госкан": "#госдоки_и_госкан",
-    "Семейный доступ": "#семейный_доступ",
-    "Другое": "#другое",
 }
-CATEGORIES = tuple(CATEGORY_TAGS)
+CATEGORIES = tuple(CATEGORY_ROUTING)
 NEW = "Новое обращение"
 REPORT = "Отчёт за сегодня"
 DESCRIPTION_LIMIT = 850
@@ -106,18 +112,26 @@ def parse_report_admin_ids(raw):
     return admin_ids
 
 
-def request_details(category, description, contact):
+def request_details(category, description, contact, assignee=None):
     text = f"Категория — {category}\nОписание — {description}"
     if contact:
         text += f"\nКонтакт — {contact}"
+    if assignee:
+        text += f"\nОтветственный — {assignee}"
     return text
 
 
-def request_caption(number, category, description, contact, message_id=None):
-    text = f"Обращение № {number:04d}\n{request_details(category, description, contact)}"
+def routing_for_category(category):
+    return CATEGORY_ROUTING.get(category, (LEGACY_CATEGORY_TAGS.get(category), None))
+
+
+def request_caption(number, category, description, contact, message_id=None, *, include_assignee=True):
+    tag, assignee = routing_for_category(category)
+    details = request_details(category, description, contact, assignee if include_assignee else None)
+    text = f"Обращение № {number:04d}\n{details}"
     if message_id is not None:
         text += f"\nID сообщения — {message_id}"
-    if tag := CATEGORY_TAGS.get(category):
+    if tag:
         text += f"\n\n{tag}"
     return text
 
@@ -154,18 +168,22 @@ async def send_content(bot, target, attachments, caption, markup=None):
 
 
 async def complete_post(bot, storage, request):
-    caption = request_caption(
+    caption_fields = (
         request["id"], request["category"], request["description"], request["contact"], request["message_id"],
     )
+    caption = request_caption(*caption_fields)
     try:
         if request["media_kind"] == "text":
             await bot.edit_message_text(
                 caption, chat_id=request["channel_id"], message_id=request["message_id"],
             )
         else:
-            # Old requests could use the entire media caption before hashtags were added.
-            if len(caption.encode("utf-16-le")) > 2 * CAPTION_LIMIT and request["category"] in CATEGORY_TAGS:
-                caption = caption.removesuffix(f"\n\n{CATEGORY_TAGS[request['category']]}")
+            # Older requests were accepted with fewer fields in the caption.
+            if len(caption.encode("utf-16-le")) > 2 * CAPTION_LIMIT:
+                caption = request_caption(*caption_fields, include_assignee=False)
+                tag, _ = routing_for_category(request["category"])
+                if tag and len(caption.encode("utf-16-le")) > 2 * CAPTION_LIMIT:
+                    caption = caption.removesuffix(f"\n\n{tag}")
             await bot.edit_message_caption(
                 chat_id=request["channel_id"], message_id=request["message_id"], caption=caption,
             )
@@ -274,7 +292,7 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         contact = f"@{user.username}" if user.username else user.full_name
         limit = DESCRIPTION_LIMIT
         if attachments:
-            # Reserve room for the profile, both identifiers, and the hashtag.
+            # Reserve room for the profile, assignee, both identifiers, and the hashtag.
             overhead = request_caption(MAX_STORED_ID, draft["category"], "", contact, MAX_STORED_ID)
             limit = min(limit, CAPTION_LIMIT - len(overhead.encode("utf-16-le")) // 2)
         if len(text.encode("utf-16-le")) > 2 * limit:
@@ -289,10 +307,11 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         ]])
         await state.update_data(description=text, contact=contact, attachments=attachments)
         await state.set_state(Form.review)
+        _, assignee = CATEGORY_ROUTING[draft["category"]]
         try:
             await send_content(
                 bot, message.chat.id, attachments,
-                request_details(draft["category"], text, contact) + "\n\nДанные будут опубликованы.",
+                request_details(draft["category"], text, contact, assignee) + "\n\nДанные будут опубликованы.",
                 buttons if len(attachments) <= 1 else None,
             )
             if len(attachments) > 1:
@@ -418,10 +437,12 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         request = storage.find_pending_publication(channel_id, int(match[1]))
         if request is None:
             return
-        expected = request_caption(request["id"], request["category"], request["description"], request["contact"])
-        tag = CATEGORY_TAGS.get(request["category"])
-        # Pending posts sent by older versions do not have a category hashtag.
-        if body == expected or (tag and body == expected.removesuffix(f"\n\n{tag}")):
+        fields = (request["id"], request["category"], request["description"], request["contact"])
+        expected = request_caption(*fields)
+        legacy = request_caption(*fields, include_assignee=False)
+        tag, _ = routing_for_category(request["category"])
+        # Pending posts from earlier versions may omit the assignee or hashtag.
+        if body in (expected, legacy) or (tag and body == legacy.removesuffix(f"\n\n{tag}")):
             storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
 
     @router.message_reaction(F.chat.id == channel_id)

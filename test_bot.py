@@ -56,6 +56,27 @@ class RecordingSession(BaseSession):
 
 
 class BotFlowTest(unittest.IsolatedAsyncioTestCase):
+    def test_each_category_routes_to_its_assignee(self):
+        expected = {
+            "Лента (новости, онгоини, офферы etc)": "@annrogozhina",
+            "ИИ-ассистент (кнопка, услуги, каталог жизненных ситуаций)": "@serjhzz",
+            "Центр уведомлений": "@serjhzz",
+            "Сплеш скрин и фотогалерея": "@annrogozhina",
+            "Платежи": "@ya_rouse_love",
+            "Профиль и настройки": "@yonjioo",
+            "Ачивки": "@oks_asachenko",
+            "Авторизация (биометрия и аватары)": "@oks_asachenko",
+            "Госдоки и госкан": "@oks_asachenko",
+            "Семейный доступ": "@dim345",
+            "Другое": "@ya_rouse_love",
+        }
+        self.assertEqual(CATEGORIES, tuple(expected))
+        for category, assignee in expected.items():
+            with self.subTest(category=category):
+                caption = request_caption(1, category, "Описание", "@user", 42)
+                self.assertIn(f"\nОтветственный — {assignee}\n", caption)
+                self.assertTrue(caption.splitlines()[-1].startswith("#"))
+
     def test_invalid_admin_ids_do_not_prevent_startup(self):
         self.assertEqual(parse_report_admin_ids(""), set())
         with self.assertLogs("bot", level="WARNING") as logs:
@@ -158,7 +179,8 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 body = edits[0].text if mode == "text" else edits[0].caption
                 self.assertIn(f"ID сообщения — {edits[0].message_id}", body)
                 self.assertIn(f"Контакт — {contact}", body)
-                self.assertIn("Категория — Уведомления и онгоинги", body)
+                self.assertIn("Категория — Центр уведомлений", body)
+                self.assertIn("Ответственный — @serjhzz", body)
                 self.assertTrue(body.endswith("\n\n#уведомления_и_онгоины"))
                 request = storage.requests_for_period(CHANNEL, NOW - 1, NOW + 1)[0]
                 self.assertEqual(request["contact"], contact)
@@ -173,6 +195,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                         )
                         self.assertIn("Не открывается экран входа", call.media[0].caption)
                         self.assertIn(f"Контакт — {contact}", call.media[0].caption)
+                        self.assertIn("Ответственный — @serjhzz", call.media[0].caption)
                         self.assertTrue(all(item.caption is None for item in call.media[1:]))
                     self.assertEqual(edits[0].message_id, (session.calls.index(public_album) + 1) * 10)
 
