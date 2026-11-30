@@ -451,7 +451,7 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
             return
         actor = f"user:{event.user.id}" if event.user else f"chat:{event.actor_chat.id}"
         emoji = {item.emoji for item in event.new_reaction if isinstance(item, ReactionTypeEmoji)}
-        storage.record_reactions(channel_id, event.message_id, actor, "👀" in emoji, "🤝" in emoji)
+        record_status(event.message_id, actor, emoji)
 
     @router.message_reaction_count(F.chat.id == channel_id)
     async def reaction_count(event: MessageReactionCountUpdated):
@@ -459,7 +459,15 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
             item.type.emoji for item in event.reactions
             if item.total_count and isinstance(item.type, ReactionTypeEmoji)
         }
-        storage.record_reactions(channel_id, event.message_id, "total", "👀" in emoji, "🤝" in emoji)
+        record_status(event.message_id, "total", emoji)
+
+    def record_status(message_id, actor, emoji):
+        storage.record_reactions(
+            channel_id, message_id, actor,
+            eyes="👀" in emoji,
+            handshake="🤝" in emoji,
+            planned="✍️" in emoji or "✍" in emoji,
+        )
 
     @router.callback_query()
     async def expired(callback: CallbackQuery):
@@ -507,7 +515,9 @@ async def main(check_only):
             log.warning("У канала нет группы обсуждений. У постов не будет кнопки «Комментировать».")
         if chat.available_reactions is not None:
             emoji = {item.emoji for item in chat.available_reactions if isinstance(item, ReactionTypeEmoji)}
-            missing = {"👀", "🤝"} - emoji
+            if "✍" in emoji:
+                emoji.add("✍️")
+            missing = {"👀", "✍️", "🤝"} - emoji
             if missing:
                 log.warning("В канале недоступны реакции для статусов: %s", " ".join(sorted(missing)))
         zone = ZoneInfo(os.getenv("REPORT_TIME_ZONE", "Europe/Moscow"))

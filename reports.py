@@ -5,11 +5,16 @@ from datetime import datetime, time, timedelta
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import LinkPreviewOptions
 
-from storage import STATUS_ACTIVE, STATUS_DONE, STATUS_NEW
+from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED
 
 
 log = logging.getLogger(__name__)
-GROUPS = ((STATUS_NEW, "⚪"), (STATUS_ACTIVE, "👀"), (STATUS_DONE, "🤝"))
+GROUPS = (
+    (STATUS_NEW, "⚪"),
+    (STATUS_VIEWED, "👀"),
+    (STATUS_PLANNED, "✍️"),
+    (STATUS_DONE, "🤝"),
+)
 
 
 def report_pages(storage, channel_id, username, day, zone):

@@ -12,7 +12,7 @@ from aiogram.types import Chat, Message, Update
 
 from bot import CATEGORIES, CONTENT_PROMPT, build_router, parse_report_admin_ids, request_caption
 from reports import report_pages
-from storage import STATUS_ACTIVE, STATUS_DONE, STATUS_NEW, Storage
+from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED, Storage
 
 
 CHANNEL = -1001234567890
@@ -207,8 +207,13 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                                       for item in emoji],
                     })
 
-                for emoji, status in [(("👀",), STATUS_ACTIVE), (("👀", "🤝"), STATUS_DONE),
-                                      (("👀",), STATUS_ACTIVE), ((), STATUS_NEW)]:
+                for emoji, status in [
+                    (("👀",), STATUS_VIEWED),
+                    (("👀", "✍️", "🤝"), STATUS_DONE),
+                    (("👀", "✍️"), STATUS_PLANNED),
+                    (("👀",), STATUS_VIEWED),
+                    ((), STATUS_NEW),
+                ]:
                     await react(*emoji)
                     request = storage.requests_for_period(CHANNEL, NOW - 1, NOW + 1)[0]
                     self.assertEqual(request["status"], status)
@@ -216,6 +221,36 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 await message(text="/report")
                 self.assertIn("🤝 Обработано", session.calls[-1].text)
                 self.assertIn(f"https://t.me/test_channel/{edits[0].message_id}", session.calls[-1].text)
+                await react("✍")
+                await message(text="/report")
+                self.assertIn("✍️ 1", session.calls[-1].text)
+                self.assertIn("✍️ Задача запланирована", session.calls[-1].text)
+                await react("👀")
+                await message(text="/report")
+                self.assertIn("👀 Просмотрено", session.calls[-1].text)
+
+    def test_existing_database_migrates_viewed_status(self):
+        with ExitStack() as resources:
+            directory = resources.enter_context(tempfile.TemporaryDirectory())
+            path = Path(directory) / "bot.db"
+            old_storage = Storage(path)
+            try:
+                request, _ = old_storage.reserve_request("old", CHANNEL, "Другое", "Описание", [])
+                old_storage.record_publication(request["id"], 10, NOW)
+                old_storage.record_reactions(CHANNEL, 10, "user:1", eyes=True, handshake=False, planned=False)
+                old_storage.db.execute("ALTER TABLE reactions DROP COLUMN planned")
+                with old_storage.db:
+                    old_storage.db.execute("UPDATE requests SET status = 'В работе'")
+            finally:
+                old_storage.db.close()
+
+            storage = Storage(path)
+            resources.callback(storage.db.close)
+            self.assertEqual(storage.find_request("old")["status"], STATUS_VIEWED)
+            storage.record_reactions(CHANNEL, 10, "user:2", eyes=False, handshake=False, planned=True)
+            self.assertEqual(storage.find_request("old")["status"], STATUS_PLANNED)
+            storage.record_reactions(CHANNEL, 10, "user:2", eyes=False, handshake=False, planned=False)
+            self.assertEqual(storage.find_request("old")["status"], STATUS_VIEWED)
 
     def test_existing_database_preserves_requests_without_contacts(self):
         with ExitStack() as resources:

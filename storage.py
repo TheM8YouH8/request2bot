@@ -3,7 +3,8 @@ from pathlib import Path
 
 
 STATUS_NEW = "Не обработано"
-STATUS_ACTIVE = "В работе"
+STATUS_VIEWED = "Просмотрено"
+STATUS_PLANNED = "Задача запланирована"
 STATUS_DONE = "Обработано"
 
 
@@ -36,6 +37,7 @@ class Storage:
                 actor TEXT NOT NULL,
                 eyes INTEGER NOT NULL,
                 handshake INTEGER NOT NULL,
+                planned INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (request_id, actor)
             );
             CREATE TABLE IF NOT EXISTS request_attachments (
@@ -57,6 +59,10 @@ class Storage:
             columns = self.db.execute("PRAGMA table_info(requests)")
             if not any(column["name"] == "contact" for column in columns.fetchall()):
                 self.db.execute("ALTER TABLE requests ADD COLUMN contact TEXT")
+            columns = self.db.execute("PRAGMA table_info(reactions)")
+            if not any(column["name"] == "planned" for column in columns.fetchall()):
+                self.db.execute("ALTER TABLE reactions ADD COLUMN planned INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE requests SET status = ? WHERE status = 'В работе'", (STATUS_VIEWED,))
 
     def reserve_request(self, confirmation, channel_id, category, description, attachments, contact=None):
         media_kind, file_id = attachments[0] if attachments else ("text", "")
@@ -126,7 +132,7 @@ class Storage:
         with self.db:
             self.db.execute("UPDATE requests SET caption_ready = 1 WHERE id = ?", (request_id,))
 
-    def record_reactions(self, channel_id, message_id, actor, eyes, handshake):
+    def record_reactions(self, channel_id, message_id, actor, eyes, handshake, planned):
         with self.db:
             request = self.db.execute(
                 "SELECT id FROM requests WHERE channel_id = ? AND message_id = ?",
@@ -142,26 +148,30 @@ class Storage:
                 self.db.execute(
                     "DELETE FROM reactions WHERE request_id = ? AND actor = 'total'", (request_id,)
                 )
-            if eyes or handshake:
+            if eyes or handshake or planned:
                 self.db.execute(
-                    """INSERT INTO reactions VALUES (?, ?, ?, ?)
+                    """INSERT INTO reactions (request_id, actor, eyes, handshake, planned)
+                       VALUES (?, ?, ?, ?, ?)
                        ON CONFLICT(request_id, actor) DO UPDATE
-                       SET eyes = excluded.eyes, handshake = excluded.handshake""",
-                    (request_id, actor, eyes, handshake),
+                       SET eyes = excluded.eyes, handshake = excluded.handshake, planned = excluded.planned""",
+                    (request_id, actor, eyes, handshake, planned),
                 )
             else:
                 self.db.execute(
                     "DELETE FROM reactions WHERE request_id = ? AND actor = ?", (request_id, actor)
                 )
             totals = self.db.execute(
-                "SELECT MAX(eyes), MAX(handshake) FROM reactions WHERE request_id = ?",
+                """SELECT MAX(eyes) AS eyes, MAX(handshake) AS handshake, MAX(planned) AS planned
+                   FROM reactions WHERE request_id = ?""",
                 (request_id,),
             ).fetchone()
             status = STATUS_NEW
-            if totals[1]:
+            if totals["handshake"]:
                 status = STATUS_DONE
-            elif totals[0]:
-                status = STATUS_ACTIVE
+            elif totals["planned"]:
+                status = STATUS_PLANNED
+            elif totals["eyes"]:
+                status = STATUS_VIEWED
             self.db.execute("UPDATE requests SET status = ? WHERE id = ?", (status, request_id))
 
     def requests_for_period(self, channel_id, start, end):
