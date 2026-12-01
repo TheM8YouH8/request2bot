@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import sqlite3
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack
 from datetime import datetime, time
 from pathlib import Path
 from uuid import uuid4
@@ -47,6 +47,7 @@ from incidents import (
     retry_operation,
 )
 from reports import deliver_report, run_schedule
+from reminders import build_discussion_router, run_reminders
 from storage import Storage
 
 
@@ -549,22 +550,22 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
             return
         actor = f"user:{event.user.id}" if event.user else f"chat:{event.actor_chat.id}"
         emoji = {item.emoji for item in event.new_reaction if isinstance(item, ReactionTypeEmoji)}
-        record_status(event.message_id, actor, emoji)
+        record_status(event.message_id, actor, emoji, bool(event.new_reaction), event.date)
 
     @router.message_reaction_count(F.chat.id == channel_id)
     async def reaction_count(event: MessageReactionCountUpdated):
-        emoji = {
-            item.type.emoji for item in event.reactions
-            if item.total_count and isinstance(item.type, ReactionTypeEmoji)
-        }
-        record_status(event.message_id, "total", emoji)
+        active = [item.type for item in event.reactions if item.total_count > 0]
+        emoji = {item.emoji for item in active if isinstance(item, ReactionTypeEmoji)}
+        record_status(event.message_id, "total", emoji, bool(active), event.date)
 
-    def record_status(message_id, actor, emoji):
+    def record_status(message_id, actor, emoji, has_reaction, changed_at):
         storage.record_reactions(
             channel_id, message_id, actor,
             eyes="👀" in emoji,
             handshake="🤝" in emoji,
             planned="✍️" in emoji or "✍" in emoji,
+            has_reaction=has_reaction,
+            changed_at=int(changed_at.timestamp()),
         )
 
     @router.callback_query()
@@ -694,6 +695,8 @@ async def main(check_only):
             storage, chat.id, chat.username, admin_ids, zone, alerts=alerts, discussion_id=chat.linked_chat_id,
             invite_link=invite_link,
         ))
+        if chat.linked_chat_id:
+            dispatcher.include_router(build_discussion_router(storage, chat.id, chat.linked_chat_id))
         commands = [
             BotCommand(command="start", description="Открыть меню"),
             BotCommand(command="new", description="Новое обращение"),
@@ -711,16 +714,20 @@ async def main(check_only):
             for request in requests:
                 await complete_post(bot, storage, request, chat.username, alerts)
 
-        schedule = asyncio.create_task(
+        schedules = [asyncio.create_task(
             run_schedule(bot, storage, chat.id, chat.username, report_time, zone, repair_captions, alerts)
-        )
+        )]
+        if chat.linked_chat_id:
+            schedules.append(asyncio.create_task(
+                run_reminders(bot, storage, chat.id, chat.username, chat.linked_chat_id, zone, alerts),
+            ))
         try:
             await dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False,
                                            allowed_updates=dispatcher.resolve_used_update_types())
         finally:
-            schedule.cancel()
-            with suppress(asyncio.CancelledError):
-                await schedule
+            for schedule in schedules:
+                schedule.cancel()
+            await asyncio.gather(*schedules, return_exceptions=True)
 
 
 if __name__ == "__main__":

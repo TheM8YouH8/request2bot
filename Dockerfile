@@ -12,7 +12,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt \
     && install -d -o bot -g bot -m 0750 /app/data \
     && touch /app/data/.keep
 
-COPY bot.py categories.py channels.py incidents.py reports.py storage.py ./
+COPY bot.py categories.py channels.py incidents.py reminders.py reports.py storage.py ./
 
 USER bot
 

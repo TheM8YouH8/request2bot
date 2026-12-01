@@ -28,6 +28,7 @@ class Storage:
                 status TEXT NOT NULL,
                 message_id INTEGER,
                 published_at INTEGER,
+                eyes_since INTEGER,
                 caption_ready INTEGER NOT NULL DEFAULT 0,
                 posting TEXT NOT NULL DEFAULT 'pending',
                 UNIQUE (channel_id, message_id)
@@ -38,6 +39,7 @@ class Storage:
                 eyes INTEGER NOT NULL,
                 handshake INTEGER NOT NULL,
                 planned INTEGER NOT NULL DEFAULT 0,
+                has_reaction INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (request_id, actor)
             );
             CREATE TABLE IF NOT EXISTS request_attachments (
@@ -59,16 +61,35 @@ class Storage:
                 recipient INTEGER NOT NULL,
                 PRIMARY KEY (operation, scope, recipient)
             );
+            CREATE TABLE IF NOT EXISTS discussion_posts (
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                discussion_id INTEGER NOT NULL,
+                discussion_message_id INTEGER NOT NULL,
+                PRIMARY KEY (channel_id, message_id, discussion_id)
+            );
+            CREATE TABLE IF NOT EXISTS request_reminders (
+                request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                attempted_at INTEGER,
+                sent_at INTEGER,
+                PRIMARY KEY (request_id, kind)
+            );
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            columns = self.db.execute("PRAGMA table_info(requests)")
-            if not any(column["name"] == "contact" for column in columns.fetchall()):
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(requests)")}
+            if "contact" not in columns:
                 self.db.execute("ALTER TABLE requests ADD COLUMN contact TEXT")
-            columns = self.db.execute("PRAGMA table_info(reactions)")
-            if not any(column["name"] == "planned" for column in columns.fetchall()):
+            if "eyes_since" not in columns:
+                self.db.execute("ALTER TABLE requests ADD COLUMN eyes_since INTEGER")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(reactions)")}
+            if "planned" not in columns:
                 self.db.execute("ALTER TABLE reactions ADD COLUMN planned INTEGER NOT NULL DEFAULT 0")
                 self.db.execute("UPDATE requests SET status = ? WHERE status = 'В работе'", (STATUS_VIEWED,))
+            if "has_reaction" not in columns:
+                self.db.execute("ALTER TABLE reactions ADD COLUMN has_reaction INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE reactions SET has_reaction = (eyes OR handshake OR planned)")
 
     def reserve_request(self, confirmation, channel_id, category, description, attachments, contact=None):
         media_kind, file_id = attachments[0] if attachments else ("text", "")
@@ -138,7 +159,8 @@ class Storage:
         with self.db:
             self.db.execute("UPDATE requests SET caption_ready = 1 WHERE id = ?", (request_id,))
 
-    def record_reactions(self, channel_id, message_id, actor, eyes, handshake, planned):
+    def record_reactions(self, channel_id, message_id, actor, eyes, handshake, planned, *,
+                         has_reaction=False, changed_at=None):
         with self.db:
             request = self.db.execute(
                 "SELECT id FROM requests WHERE channel_id = ? AND message_id = ?",
@@ -154,13 +176,15 @@ class Storage:
                 self.db.execute(
                     "DELETE FROM reactions WHERE request_id = ? AND actor = 'total'", (request_id,)
                 )
-            if eyes or handshake or planned:
+            has_reaction = has_reaction or eyes or handshake or planned
+            if has_reaction:
                 self.db.execute(
-                    """INSERT INTO reactions (request_id, actor, eyes, handshake, planned)
-                       VALUES (?, ?, ?, ?, ?)
+                    """INSERT INTO reactions (request_id, actor, eyes, handshake, planned, has_reaction)
+                       VALUES (?, ?, ?, ?, ?, ?)
                        ON CONFLICT(request_id, actor) DO UPDATE
-                       SET eyes = excluded.eyes, handshake = excluded.handshake, planned = excluded.planned""",
-                    (request_id, actor, eyes, handshake, planned),
+                       SET eyes = excluded.eyes, handshake = excluded.handshake, planned = excluded.planned,
+                           has_reaction = excluded.has_reaction""",
+                    (request_id, actor, eyes, handshake, planned, has_reaction),
                 )
             else:
                 self.db.execute(
@@ -178,7 +202,52 @@ class Storage:
                 status = STATUS_PLANNED
             elif totals["eyes"]:
                 status = STATUS_VIEWED
-            self.db.execute("UPDATE requests SET status = ? WHERE id = ?", (status, request_id))
+            self.db.execute(
+                """UPDATE requests SET status = ?,
+                   eyes_since = CASE WHEN ? THEN COALESCE(eyes_since, ?) ELSE NULL END WHERE id = ?""",
+                (status, bool(totals["eyes"]), changed_at, request_id),
+            )
+
+    def record_discussion_post(self, channel_id, message_id, discussion_id, discussion_message_id):
+        with self.db:
+            self.db.execute(
+                """INSERT OR IGNORE INTO discussion_posts
+                   (channel_id, message_id, discussion_id, discussion_message_id) VALUES (?, ?, ?, ?)""",
+                (channel_id, message_id, discussion_id, discussion_message_id),
+            )
+
+    def reply_targets(self, channel_id, discussion_id, kind, request_id=None):
+        return self.db.execute(
+            """SELECT q.id, q.category, q.message_id, q.published_at, q.eyes_since, q.status,
+                      d.discussion_message_id, r.sent_at, r.attempted_at,
+                      EXISTS (SELECT 1 FROM reactions x WHERE x.request_id = q.id AND x.has_reaction) AS reacted
+               FROM requests q
+               JOIN discussion_posts d ON q.channel_id = d.channel_id AND q.message_id = d.message_id
+               LEFT JOIN request_reminders r ON r.request_id = q.id AND r.kind = ?
+               WHERE q.channel_id = ? AND d.discussion_id = ? AND q.posting = 'published'
+                 AND q.published_at IS NOT NULL AND q.status IN (?, ?)
+                 AND (? IS NULL OR q.id = ?)
+               ORDER BY q.id""",
+            (kind, channel_id, discussion_id, STATUS_NEW, STATUS_VIEWED, request_id, request_id),
+        ).fetchall()
+
+    def claim_reminder(self, request_id, kind, now, cutoff):
+        with self.db:
+            return bool(self.db.execute(
+                """INSERT INTO request_reminders (request_id, kind, attempted_at) VALUES (?, ?, ?)
+                   ON CONFLICT(request_id, kind) DO UPDATE SET attempted_at = excluded.attempted_at
+                   WHERE COALESCE(request_reminders.attempted_at, 0) <= ?
+                     AND COALESCE(request_reminders.sent_at, 0) <= ?""",
+                (request_id, kind, now, cutoff, cutoff),
+            ).rowcount)
+
+    def finish_reminder(self, request_id, kind, attempt, sent_at):
+        with self.db:
+            self.db.execute(
+                """UPDATE request_reminders SET attempted_at = NULL, sent_at = COALESCE(?, sent_at)
+                   WHERE request_id = ? AND kind = ? AND attempted_at = ?""",
+                (sent_at, request_id, kind, attempt),
+            )
 
     def requests_for_period(self, channel_id, start, end, *, include_backlog=False):
         return self.db.execute(
