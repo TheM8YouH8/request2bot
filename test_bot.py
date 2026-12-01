@@ -8,10 +8,12 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import Chat, Message, Update
 
 from bot import CONTENT_PROMPT, build_router, parse_report_admin_ids, request_caption
 from categories import CATEGORIES
+from incidents import CriticalAlerts
 from reports import report_pages
 from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED, Storage
 
@@ -28,6 +30,7 @@ class RecordingSession(BaseSession):
     def __init__(self):
         super().__init__()
         self.calls = []
+        self.fail_publication = False
 
     async def close(self):
         pass
@@ -38,6 +41,8 @@ class RecordingSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
         name = method.__api_method__
+        if self.fail_publication and name == "sendPhoto" and method.chat_id == CHANNEL:
+            raise TelegramNetworkError(method, "Response timed out")
         if name in {"answerCallbackQuery", "editMessageCaption", "editMessageText"}:
             return True
         if name == "sendMediaGroup":
@@ -97,16 +102,21 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_publish_video_with_separate_description(self):
         await self.check_publication("video")
 
-    async def check_publication(self, mode):
+    async def test_ambiguous_publication_alerts_admin_without_resending(self):
+        await self.check_publication("photo", fail_publication=True)
+
+    async def check_publication(self, mode, fail_publication=False):
         with ExitStack() as resources:
             directory = resources.enter_context(tempfile.TemporaryDirectory())
             storage = Storage(Path(directory) / "bot.db")
             resources.callback(storage.db.close)
             session = RecordingSession()
+            session.fail_publication = fail_publication
             async with Bot("123456:fake", session=session) as bot:
                 dispatcher = Dispatcher()
                 dispatcher.include_router(build_router(
                     storage, CHANNEL, "test_channel", {USER}, ZONE, album_delay=0.1,
+                    alerts=CriticalAlerts(storage, {900} if fail_publication else {}, ZONE),
                 ))
                 update_id = 0
                 account = (dict(ACCOUNT, first_name="Иван", last_name="Иванов") if mode == "album"
@@ -166,6 +176,20 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 contact = "Иван Иванов" if mode == "album" else "@test_user"
                 send_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
                 self.assertEqual(send_button.text, "Отправить")
+                if fail_publication:
+                    with self.assertLogs("incidents", level="ERROR"):
+                        await click(send_button.callback_data)
+                        await click(send_button.callback_data)
+                    sends = [call for call in session.calls if call.__api_method__ == "sendPhoto"
+                             and call.chat_id == CHANNEL]
+                    self.assertEqual(len(sends), 1)
+                    notices = [call for call in session.calls if call.__api_method__ == "sendMessage"
+                               and call.chat_id == 900]
+                    self.assertEqual(len(notices), 1)
+                    self.assertIn("Публикация обращения", notices[0].text)
+                    self.assertIn("№ 0001", notices[0].text)
+                    self.assertEqual(storage.db.execute("SELECT posting FROM requests").fetchone()[0], "pending")
+                    return
                 await click(send_button.callback_data)
                 await click(send_button.callback_data)
                 expected_method = {

@@ -53,6 +53,12 @@ class Storage:
                 state TEXT NOT NULL,
                 PRIMARY KEY (channel_id, day)
             );
+            CREATE TABLE IF NOT EXISTS critical_alerts (
+                operation TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                recipient INTEGER NOT NULL,
+                PRIMARY KEY (operation, scope, recipient)
+            );
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -195,3 +201,13 @@ class Storage:
                 "UPDATE daily_reports SET state = 'sent' WHERE channel_id = ? AND day = ?",
                 (channel_id, day),
             )
+
+    def claim_critical_alert(self, operation, scope, recipient):
+        with self.db:
+            return bool(self.db.execute(
+                "INSERT OR IGNORE INTO critical_alerts VALUES (?, ?, ?)", (operation, scope, recipient)
+            ).rowcount)
+
+    def clear_critical_alert(self, operation, scope):
+        with self.db:
+            self.db.execute("DELETE FROM critical_alerts WHERE operation = ? AND scope = ?", (operation, scope))

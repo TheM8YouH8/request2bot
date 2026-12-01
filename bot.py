@@ -3,7 +3,8 @@ import asyncio
 import logging
 import os
 import re
-from contextlib import suppress
+import sqlite3
+from contextlib import AsyncExitStack, suppress
 from datetime import datetime, time
 from pathlib import Path
 from uuid import uuid4
@@ -13,9 +14,6 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
-    TelegramForbiddenError,
-    TelegramRetryAfter,
-    TelegramUnauthorizedError,
 )
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -23,6 +21,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaDocument,
@@ -38,7 +37,15 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from categories import CATEGORIES, routing_for_category
-from reports import report_pages, run_schedule, send_report
+from incidents import (
+    CHANNEL_PERMISSIONS,
+    DISCUSSION_PERMISSIONS,
+    PUBLICATION,
+    CriticalAlerts,
+    definitely_not_sent,
+    retry_operation,
+)
+from reports import deliver_report, run_schedule
 from storage import Storage
 
 
@@ -72,7 +79,7 @@ def menu(is_admin):
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
-def parse_report_admin_ids(raw):
+def parse_report_admin_ids(raw, setting="REPORT_ADMIN_IDS"):
     admin_ids = set()
     invalid_count = 0
     for item in raw.split(","):
@@ -86,9 +93,9 @@ def parse_report_admin_ids(raw):
             invalid_count += 1
     if invalid_count:
         log.warning(
-            "REPORT_ADMIN_IDS: пропущено некорректных значений — %s. "
+            "%s: пропущено некорректных значений — %s. "
             "Укажите числовые Telegram ID через запятую. Свой ID можно узнать командой /id.",
-            invalid_count,
+            setting, invalid_count,
         )
     return admin_ids
 
@@ -144,15 +151,17 @@ async def send_content(bot, target, attachments, caption, markup=None):
     return posts[0]
 
 
-async def complete_post(bot, storage, request):
+async def complete_post(bot, storage, request, username, alerts):
     caption_fields = (
         request["id"], request["category"], request["description"], request["contact"], request["message_id"],
     )
     caption = request_caption(*caption_fields)
     try:
         if request["media_kind"] == "text":
-            await bot.edit_message_text(
-                caption, chat_id=request["channel_id"], message_id=request["message_id"],
+            await retry_operation(
+                lambda: bot.edit_message_text(
+                    caption, chat_id=request["channel_id"], message_id=request["message_id"],
+                ), repeat_safe=True,
             )
         else:
             # Older requests were accepted with fewer fields in the caption.
@@ -161,25 +170,43 @@ async def complete_post(bot, storage, request):
                 tag, _ = routing_for_category(request["category"])
                 if tag and len(caption.encode("utf-16-le")) > 2 * CAPTION_LIMIT:
                     caption = caption.removesuffix(f"\n\n{tag}")
-            await bot.edit_message_caption(
-                chat_id=request["channel_id"], message_id=request["message_id"], caption=caption,
+            await retry_operation(
+                lambda: bot.edit_message_caption(
+                    chat_id=request["channel_id"], message_id=request["message_id"], caption=caption,
+                ), repeat_safe=True,
             )
-    except TelegramBadRequest as error:
-        if "message is not modified" not in error.message.lower():
-            log.warning("Не удалось обновить подпись обращения № %s", request["id"])
-            return
     except TelegramAPIError as error:
-        log.warning("Не удалось обновить подпись обращения № %s (%s)",
-                    request["id"], type(error).__name__)
-        return
-    storage.finish_caption(request["id"])
+        if not (isinstance(error, TelegramBadRequest) and "message is not modified" in error.message.lower()):
+            await alerts.report(
+                bot, PUBLICATION, f"{request['channel_id']}:{request['id']}:caption", error,
+                request_id=request["id"], link=f"https://t.me/{username}/{request['message_id']}",
+            )
+            return
+    try:
+        await retry_operation(lambda: storage.finish_caption(request["id"]), repeat_safe=True)
+    except sqlite3.Error as error:
+        await alerts.report(
+            bot, PUBLICATION, f"{request['channel_id']}:{request['id']}:caption", error,
+            request_id=request["id"], link=f"https://t.me/{username}/{request['message_id']}",
+        )
 
 
-def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0):
+def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0, *,
+                 alerts=None, discussion_id=None):
     router = Router()
     router.message.filter(F.chat.type == "private")
     router.callback_query.filter(F.message.chat.type == "private")
     album_tasks = {}
+    alerts = alerts if alerts is not None else CriticalAlerts(storage, (), zone)
+
+    @router.my_chat_member(F.chat.id.in_({channel_id, discussion_id} - {None}))
+    async def permissions_changed(event: ChatMemberUpdated, bot: Bot):
+        if event.chat.id == channel_id:
+            await check_channel_permissions(bot, alerts, channel_id, event.new_chat_member)
+        else:
+            await check_discussion_permissions(
+                bot, alerts, channel_id, discussion_id, event.new_chat_member.user.id, event.new_chat_member,
+            )
 
     def cancel_album(chat_id):
         if task := album_tasks.pop(chat_id, None):
@@ -214,9 +241,12 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         if message.from_user.id not in admin_ids:
             await message.answer("Отчёт доступен администраторам.")
             return
-        now = datetime.now(zone)
-        await send_report(bot, message.chat.id,
-                          report_pages(storage, channel_id, username, now.date(), zone))
+        try:
+            await deliver_report(
+                bot, message.chat.id, storage, channel_id, username, datetime.now(zone).date(), zone, alerts,
+            )
+        except Exception:
+            await message.answer("Не удалось сформировать или отправить отчёт. Попробуйте позже.")
 
     async def ask_category(message, state):
         cancel_album(message.chat.id)
@@ -363,7 +393,13 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         confirmation = callback.data.split(":")[1]
         # Bind the persisted confirmation to its originating private chat.
         key = f"{channel_id}:{callback.from_user.id}:{confirmation}"
-        request = storage.find_request(key)
+        scope = f"{channel_id}:{confirmation}"
+        try:
+            request = await retry_operation(lambda: storage.find_request(key), repeat_safe=True)
+        except sqlite3.Error as error:
+            await alerts.report(bot, PUBLICATION, scope, error)
+            await callback.answer("База временно недоступна. Попробуйте позже.", show_alert=True)
+            return
         if request and request["posting"] == "published":
             await callback.answer()
             await acknowledge(callback.message, request)
@@ -376,42 +412,84 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
             await callback.answer("Эта кнопка устарела. Начните новое обращение.", show_alert=True)
             return
         await callback.answer()
-        request, should_send = storage.reserve_request(
-            key, channel_id, draft["category"], draft["description"], draft["attachments"],
-            contact=draft["contact"],
-        )
+        try:
+            request, should_send = await retry_operation(
+                lambda: storage.reserve_request(
+                    key, channel_id, draft["category"], draft["description"], draft["attachments"],
+                    contact=draft["contact"],
+                ), repeat_safe=True,
+            )
+        except sqlite3.Error as error:
+            await alerts.report(bot, PUBLICATION, scope, error)
+            await callback.message.answer("Не удалось сохранить обращение. Попробуйте позже.")
+            return
         if not should_send:
             return
+        category = request["category"]
+        missing_assignee = not routing_for_category(category)[1]
         try:
-            post = await send_content(
-                bot, channel_id, storage.attachments_for_request(request),
-                request_caption(request["id"], request["category"], request["description"], request["contact"]),
-            )
-        except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter, TelegramUnauthorizedError) as error:
-            storage.fail_request(request["id"])
-            log.warning("Канал отклонил обращение № %s (%s)", request["id"], type(error).__name__)
-            await callback.message.answer("Telegram отклонил публикацию. Попробуйте отправить ещё раз.")
+            attachments = await retry_operation(lambda: storage.attachments_for_request(request), repeat_safe=True)
+        except sqlite3.Error as error:
+            await alerts.report(bot, PUBLICATION, scope, error, request_id=request["id"])
+            await callback.message.answer("Не удалось прочитать вложения. Обращение ожидает сверки.")
             return
+        try:
+            post = await retry_operation(
+                lambda: send_content(
+                    bot, channel_id, attachments,
+                    request_caption(request["id"], category, request["description"], request["contact"]),
+                )
+            )
         except TelegramAPIError as error:
-            log.error("Обращение № %s требует сверки (%s)", request["id"], type(error).__name__)
+            await alerts.report(bot, PUBLICATION, scope, error, request_id=request["id"])
+            if missing_assignee:
+                await alerts.missing_assignee(bot, channel_id, category, request["id"])
+            if definitely_not_sent(error):
+                try:
+                    await retry_operation(lambda: storage.fail_request(request["id"]), repeat_safe=True)
+                except sqlite3.Error as state_error:
+                    await alerts.report(bot, PUBLICATION, scope, state_error, request_id=request["id"])
+                else:
+                    await callback.message.answer("Telegram отклонил публикацию. Попробуйте отправить ещё раз.")
+                    return
             await callback.message.answer(
                 f"Telegram не подтвердил публикацию обращения № {request['id']:04d}. "
                 "Сообщите этот номер администратору для сверки."
             )
             return
-        storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
-        request = storage.find_request(key)
+        link = f"https://t.me/{username}/{post.message_id}"
+        try:
+            await retry_operation(
+                lambda: storage.record_publication(request["id"], post.message_id, int(post.date.timestamp())),
+                repeat_safe=True,
+            )
+            request = await retry_operation(lambda: storage.find_request(key), repeat_safe=True)
+        except sqlite3.Error as error:
+            await alerts.report(bot, PUBLICATION, scope, error, request_id=request["id"], link=link)
+            await callback.message.answer("Обращение опубликовано и ожидает сверки.\n" + link)
+            return
+        if missing_assignee:
+            await alerts.missing_assignee(bot, channel_id, category, request["id"], link)
         await state.clear()
-        await complete_post(bot, storage, request)
+        await complete_post(bot, storage, request, username, alerts)
         await acknowledge(callback.message, request)
 
     @router.channel_post(F.chat.id == channel_id)
-    async def reconcile_post(post: Message):
+    async def reconcile_post(post: Message, bot: Bot):
         body = post.caption or post.text or ""
         match = re.match(r"^Обращение № (\d{4,})\n", body)
         if match is None:
             return
-        request = storage.find_pending_publication(channel_id, int(match[1]))
+        request_id = int(match[1])
+        link = f"https://t.me/{username}/{post.message_id}"
+        scope = f"{channel_id}:{request_id}:reconciliation"
+        try:
+            request = await retry_operation(
+                lambda: storage.find_pending_publication(channel_id, request_id), repeat_safe=True,
+            )
+        except sqlite3.Error as error:
+            await alerts.report(bot, PUBLICATION, scope, error, request_id=request_id, link=link)
+            return
         if request is None:
             return
         fields = (request["id"], request["category"], request["description"], request["contact"])
@@ -420,7 +498,13 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         tag, _ = routing_for_category(request["category"])
         # Pending posts from earlier versions may omit the assignee or hashtag.
         if body in (expected, legacy) or (tag and body == legacy.removesuffix(f"\n\n{tag}")):
-            storage.record_publication(request["id"], post.message_id, int(post.date.timestamp()))
+            try:
+                await retry_operation(
+                    lambda: storage.record_publication(request_id, post.message_id, int(post.date.timestamp())),
+                    repeat_safe=True,
+                )
+            except sqlite3.Error as error:
+                await alerts.report(bot, PUBLICATION, scope, error, request_id=request_id, link=link)
 
     @router.message_reaction(F.chat.id == channel_id)
     async def reaction(event: MessageReactionUpdated):
@@ -462,6 +546,46 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
     return router
 
 
+async def check_channel_permissions(bot, alerts, channel_id, member):
+    allowed = member.status == "administrator" and getattr(member, "can_post_messages", False)
+    if allowed:
+        alerts.clear(CHANNEL_PERMISSIONS, channel_id)
+    else:
+        await alerts.report(
+            bot, CHANNEL_PERMISSIONS, channel_id,
+            PermissionError("Боту нужны права администратора канала и разрешение публиковать сообщения."),
+        )
+    return allowed
+
+
+async def check_discussion_permissions(bot, alerts, channel_id, discussion_id, bot_id, member=None):
+    scope = f"{channel_id}:{discussion_id}"
+    if discussion_id is None:
+        await alerts.report(
+            bot, DISCUSSION_PERMISSIONS, scope,
+            PermissionError("Канал не связан с группой обсуждений."),
+        )
+        return
+
+    async def verify():
+        current = member if member is not None else await bot.get_chat_member(discussion_id, bot_id)
+        if current.status in {"administrator", "creator"}:
+            return
+        if current.status == "member":
+            group = await bot.get_chat(discussion_id)
+            if group.permissions is None or group.permissions.can_send_messages is True:
+                return
+        if current.status == "restricted" and current.is_member and current.can_send_messages:
+            return
+        raise PermissionError("Бот должен участвовать в группе обсуждений и иметь право отправлять сообщения.")
+
+    try:
+        await alerts.run(bot, DISCUSSION_PERMISSIONS, scope, verify, repeat_safe=True)
+    except (TelegramAPIError, PermissionError):
+        return
+    alerts.clear(DISCUSSION_PERMISSIONS, scope)
+
+
 async def main(check_only):
     load_dotenv()
     token = os.environ.get("BOT_TOKEN")
@@ -469,15 +593,39 @@ async def main(check_only):
     if not token:
         raise SystemExit("Укажите BOT_TOKEN в окружении или в .env.")
     admin_ids = parse_report_admin_ids(os.getenv("REPORT_ADMIN_IDS", ""))
-    async with Bot(token) as bot:
-        identity = await bot.get_me()
-        chat = await bot.get_chat(channel)
-        member = await bot.get_chat_member(chat.id, identity.id)
+    zone = ZoneInfo(os.getenv("REPORT_TIME_ZONE", "Europe/Moscow"))
+    tech_ids = parse_report_admin_ids(os.getenv("TECH_ADMIN_IDS", ""), "TECH_ADMIN_IDS")
+    async with AsyncExitStack() as resources:
+        bot = await resources.enter_async_context(Bot(token))
+
+        async def channel_access():
+            identity = await bot.get_me()
+            chat = await bot.get_chat(channel)
+            member = await bot.get_chat_member(chat.id, identity.id)
+            return identity, chat, member
+
+        if check_only:
+            identity, chat, member = await retry_operation(channel_access, repeat_safe=True)
+        else:
+            storage = Storage(Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3")))
+            resources.callback(storage.db.close)
+            alerts = CriticalAlerts(storage, tech_ids, zone)
+            identity, chat, member = await alerts.run(
+                bot, CHANNEL_PERMISSIONS, f"config:{channel}", channel_access, repeat_safe=True,
+            )
+            alerts.clear(CHANNEL_PERMISSIONS, f"config:{channel}")
         if chat.type != "channel" or not chat.username:
+            if not check_only:
+                await alerts.report(
+                    bot, CHANNEL_PERMISSIONS, chat.id,
+                    ValueError("CHANNEL должен указывать на публичный Telegram-канал."),
+                )
             raise SystemExit("CHANNEL должен указывать на публичный Telegram-канал.")
-        if member.status != "administrator" or not getattr(member, "can_post_messages", False):
+        allowed = (member.status == "administrator" and getattr(member, "can_post_messages", False)
+                   if check_only else await check_channel_permissions(bot, alerts, chat.id, member))
+        if not allowed:
             raise SystemExit("Боту нужны права администратора канала и разрешение публиковать сообщения.")
-        webhook = await bot.get_webhook_info()
+        webhook = await retry_operation(bot.get_webhook_info, repeat_safe=True)
         if check_only:
             reactions = chat.available_reactions
             available = ("все стандартные" if reactions is None else
@@ -488,8 +636,7 @@ async def main(check_only):
             return
         if webhook.url:
             raise SystemExit("У бота активен webhook. Для запуска в режиме polling его нужно отключить.")
-        if not chat.linked_chat_id:
-            log.warning("У канала нет группы обсуждений. У постов не будет кнопки «Комментировать».")
+        await check_discussion_permissions(bot, alerts, chat.id, chat.linked_chat_id, identity.id)
         if chat.available_reactions is not None:
             emoji = {item.emoji for item in chat.available_reactions if isinstance(item, ReactionTypeEmoji)}
             if "✍" in emoji:
@@ -497,35 +644,38 @@ async def main(check_only):
             missing = {"👀", "✍️", "🤝"} - emoji
             if missing:
                 log.warning("В канале недоступны реакции для статусов: %s", " ".join(sorted(missing)))
-        zone = ZoneInfo(os.getenv("REPORT_TIME_ZONE", "Europe/Moscow"))
         report_time = time.fromisoformat(os.getenv("REPORT_TIME", "00:05"))
-        storage = Storage(Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3")))
         dispatcher = Dispatcher()
-        dispatcher.include_router(build_router(storage, chat.id, chat.username, admin_ids, zone))
-        await bot.set_my_commands([
+        dispatcher.include_router(build_router(
+            storage, chat.id, chat.username, admin_ids, zone, alerts=alerts, discussion_id=chat.linked_chat_id,
+        ))
+        commands = [
             BotCommand(command="start", description="Открыть меню"),
             BotCommand(command="new", description="Новое обращение"),
             BotCommand(command="id", description="Мой Telegram ID"),
             BotCommand(command="cancel", description="Отменить заполнение"),
-        ])
+        ]
+        await retry_operation(lambda: bot.set_my_commands(commands), repeat_safe=True)
 
         async def repair_captions():
-            for request in storage.unfinished_captions(chat.id):
-                await complete_post(bot, storage, request)
+            try:
+                requests = await retry_operation(lambda: storage.unfinished_captions(chat.id), repeat_safe=True)
+            except sqlite3.Error as error:
+                await alerts.report(bot, PUBLICATION, f"{chat.id}:caption-repair", error)
+                return
+            for request in requests:
+                await complete_post(bot, storage, request, chat.username, alerts)
 
         schedule = asyncio.create_task(
-            run_schedule(bot, storage, chat.id, chat.username, report_time, zone, repair_captions)
+            run_schedule(bot, storage, chat.id, chat.username, report_time, zone, repair_captions, alerts)
         )
         try:
             await dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False,
                                            allowed_updates=dispatcher.resolve_used_update_types())
         finally:
             schedule.cancel()
-            try:
-                with suppress(asyncio.CancelledError):
-                    await schedule
-            finally:
-                storage.db.close()
+            with suppress(asyncio.CancelledError):
+                await schedule
 
 
 if __name__ == "__main__":

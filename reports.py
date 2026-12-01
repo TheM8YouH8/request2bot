@@ -1,15 +1,13 @@
 import asyncio
-import logging
 from datetime import datetime, time, timedelta
 
-from aiogram.exceptions import TelegramAPIError
 from aiogram.types import LinkPreviewOptions
 
 from categories import routing_for_category
+from incidents import REPORT_DELIVERY, REPORT_FORMATION, retry_operation
 from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED
 
 
-log = logging.getLogger(__name__)
 GROUPS = (
     (STATUS_NEW, "⚪"),
     (STATUS_VIEWED, "👀"),
@@ -18,7 +16,7 @@ GROUPS = (
 )
 
 
-def report_pages(storage, channel_id, username, day, zone):
+def report_pages(storage, channel_id, username, day, zone, *, missing_assignees=None):
     start = datetime.combine(day, time.min, zone).timestamp()
     end = datetime.combine(day + timedelta(days=1), time.min, zone).timestamp()
     requests = storage.requests_for_period(channel_id, start, end, include_backlog=True)
@@ -43,9 +41,13 @@ def report_pages(storage, channel_id, username, day, zone):
         footer = ""
         if status == STATUS_NEW:
             heading += " (за всё время)"
-            assignees = dict.fromkeys(
-                assignee for row in rows if (assignee := routing_for_category(row["category"])[1])
-            )
+            assignees = {}
+            for row in rows:
+                _, assignee = routing_for_category(row["category"])
+                if assignee:
+                    assignees[assignee] = None
+                elif missing_assignees is not None:
+                    missing_assignees.setdefault(row["category"], row)
             if assignees:
                 footer = "\n\nОтветственные — " + ", ".join(assignees)
         section = f"\n\n{heading}"
@@ -69,23 +71,50 @@ def report_pages(storage, channel_id, username, day, zone):
 
 async def send_report(bot, target, pages):
     for page in pages:
-        await bot.send_message(target, page, link_preview_options=LinkPreviewOptions(is_disabled=True))
+        await retry_operation(
+            lambda: bot.send_message(target, page, link_preview_options=LinkPreviewOptions(is_disabled=True))
+        )
 
 
-async def run_schedule(bot, storage, channel_id, username, report_time, zone, repair_captions):
+async def deliver_report(bot, target, storage, channel_id, username, day, zone, alerts):
+    scope = f"{channel_id}:{target}:{day.isoformat()}"
+    missing_assignees = {}
+
+    pages = await alerts.run(
+        bot, REPORT_FORMATION, scope,
+        lambda: report_pages(storage, channel_id, username, day, zone, missing_assignees=missing_assignees),
+        repeat_safe=True,
+    )
+    alerts.clear(REPORT_FORMATION, scope)
+    for category, row in missing_assignees.items():
+        await alerts.missing_assignee(
+            bot, channel_id, category, row["id"], f"https://t.me/{username}/{row['message_id']}",
+        )
+    try:
+        await send_report(bot, target, pages)
+    except Exception as error:
+        await alerts.report(bot, REPORT_DELIVERY, scope, error)
+        raise
+    alerts.clear(REPORT_DELIVERY, scope)
+
+
+async def run_schedule(bot, storage, channel_id, username, report_time, zone, repair_captions, alerts):
     while True:
         await repair_captions()
         now = datetime.now(zone)
         # Run after the day closes so late-night requests are included.
         day = now.date() - timedelta(days=1)
         day_key = day.isoformat()
-        if now.time() >= report_time and storage.reserve_report(channel_id, day_key):
+        if now.time() >= report_time:
+            scope = f"{channel_id}:{channel_id}:{day_key}"
+
             try:
-                pages = report_pages(storage, channel_id, username, day, zone)
-                await send_report(bot, channel_id, pages)
-            except TelegramAPIError as error:
-                log.error("Автоматический отчёт %s требует проверки (%s)",
-                          day_key, type(error).__name__)
-            else:
-                storage.finish_report(channel_id, day_key)
+                if await alerts.run(bot, REPORT_FORMATION, scope,
+                                    lambda: storage.reserve_report(channel_id, day_key), repeat_safe=True):
+                    await deliver_report(bot, channel_id, storage, channel_id, username, day, zone, alerts)
+                    await alerts.run(bot, REPORT_DELIVERY, scope,
+                                     lambda: storage.finish_report(channel_id, day_key), repeat_safe=True)
+            except Exception:
+                # The incident is logged and a reserved report is never resent as a whole.
+                pass
         await asyncio.sleep(30)

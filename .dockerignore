@@ -3,5 +3,6 @@
 !requirements.txt
 !bot.py
 !categories.py
+!incidents.py
 !reports.py
 !storage.py
