@@ -1,9 +1,13 @@
 import asyncio
+import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
@@ -11,7 +15,7 @@ from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import Chat, Message, Update
 
-from bot import CONTENT_PROMPT, build_router, parse_report_admin_ids, request_caption
+from bot import CONTENT_PROMPT, build_router, main, parse_report_admin_ids, request_caption
 from categories import CATEGORIES
 from incidents import CriticalAlerts
 from reports import report_pages
@@ -31,6 +35,7 @@ class RecordingSession(BaseSession):
         super().__init__()
         self.calls = []
         self.fail_publication = False
+        self.member_status = "member"
 
     async def close(self):
         pass
@@ -43,6 +48,8 @@ class RecordingSession(BaseSession):
         name = method.__api_method__
         if self.fail_publication and name == "sendPhoto" and method.chat_id == CHANNEL:
             raise TelegramNetworkError(method, "Response timed out")
+        if name == "getChatMember":
+            return SimpleNamespace(status=self.member_status)
         if name in {"answerCallbackQuery", "editMessageCaption", "editMessageText"}:
             return True
         if name == "sendMediaGroup":
@@ -102,20 +109,43 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_publish_video_with_separate_description(self):
         await self.check_publication("video")
 
+    async def test_private_channel_requires_membership_and_uses_private_links(self):
+        await self.check_publication("photo", private_channel=True)
+
+    async def test_dry_startup_accepts_private_channel_numeric_id(self):
+        bot = AsyncMock()
+        bot.__aenter__.return_value = bot
+        bot.get_me.return_value = SimpleNamespace(id=1, username="test_bot")
+        bot.get_chat.return_value = SimpleNamespace(
+            id=CHANNEL, type="channel", username=None, available_reactions=None, linked_chat_id=None,
+        )
+        bot.get_chat_member.return_value = SimpleNamespace(status="administrator", can_post_messages=True)
+        bot.get_webhook_info.return_value = SimpleNamespace(url="")
+        output = StringIO()
+        with patch.dict(os.environ, {"BOT_TOKEN": "123456:fake", "CHANNEL": str(CHANNEL)}, clear=True):
+            with patch("bot.Bot", return_value=bot), redirect_stdout(output):
+                await main(check_only=True)
+        bot.get_chat.assert_awaited_once_with(CHANNEL)
+        self.assertIn("приватный канал", output.getvalue())
+        bot.send_message.assert_not_awaited()
+
     async def test_ambiguous_publication_alerts_admin_without_resending(self):
         await self.check_publication("photo", fail_publication=True)
 
-    async def check_publication(self, mode, fail_publication=False):
+    async def check_publication(self, mode, fail_publication=False, private_channel=False):
         with ExitStack() as resources:
             directory = resources.enter_context(tempfile.TemporaryDirectory())
             storage = Storage(Path(directory) / "bot.db")
             resources.callback(storage.db.close)
             session = RecordingSession()
             session.fail_publication = fail_publication
+            username = None if private_channel else "test_channel"
+            invite = "https://t.me/+example_invite" if private_channel else None
+            link_base = "https://t.me/c/1234567890" if private_channel else "https://t.me/test_channel"
             async with Bot("123456:fake", session=session) as bot:
                 dispatcher = Dispatcher()
                 dispatcher.include_router(build_router(
-                    storage, CHANNEL, "test_channel", {USER}, ZONE, album_delay=0.1,
+                    storage, CHANNEL, username, {USER}, ZONE, album_delay=0.1, invite_link=invite,
                     alerts=CriticalAlerts(storage, {900} if fail_publication else {}, ZONE),
                 ))
                 update_id = 0
@@ -140,7 +170,17 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 await message(text="/start")
                 await message(text="/id")
                 self.assertEqual(session.calls[-1].text, f"Ваш Telegram ID — {USER}")
+                if private_channel:
+                    session.member_status = "left"
                 await message(text="Новое обращение")
+                if private_channel:
+                    blocked = session.calls[-1]
+                    self.assertIn("необходимо вступить", blocked.text)
+                    join_button, recheck_button = blocked.reply_markup.inline_keyboard
+                    self.assertEqual(join_button[0].url, invite)
+                    self.assertEqual(recheck_button[0].text, "Проверить подписку")
+                    session.member_status = "member"
+                    await click(recheck_button[0].callback_data)
                 buttons = session.calls[-1].reply_markup.inline_keyboard
                 self.assertEqual([row[0].text for row in buttons], list(CATEGORIES))
                 self.assertEqual(len(buttons), 11)
@@ -176,6 +216,14 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 contact = "Иван Иванов" if mode == "album" else "@test_user"
                 send_button = session.calls[-1].reply_markup.inline_keyboard[0][0]
                 self.assertEqual(send_button.text, "Отправить")
+                if private_channel:
+                    session.member_status = "left"
+                    await click(send_button.callback_data)
+                    self.assertIn("необходимо вступить", session.calls[-1].text)
+                    self.assertIsNone(storage.db.execute("SELECT id FROM requests").fetchone())
+                    session.member_status = "member"
+                    await click(session.calls[-1].reply_markup.inline_keyboard[-1][0].callback_data)
+                    self.assertIn("Подписка подтверждена", session.calls[-1].text)
                 if fail_publication:
                     with self.assertLogs("incidents", level="ERROR"):
                         await click(send_button.callback_data)
@@ -203,6 +251,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 edits = [call for call in session.calls if call.__api_method__ == edit_method]
                 body = edits[0].text if mode == "text" else edits[0].caption
                 self.assertIn(f"ID сообщения — {edits[0].message_id}", body)
+                self.assertIn(f"{link_base}/{edits[0].message_id}", session.calls[-1].text)
                 self.assertIn(f"Контакт — {contact}", body)
                 self.assertIn("Категория — Центр уведомлений", body)
                 self.assertIn("Ответственный — @serjhzz", body)
@@ -245,7 +294,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 await react("🤝")
                 await message(text="/report")
                 self.assertIn("🤝 Обработано", session.calls[-1].text)
-                self.assertIn(f"https://t.me/test_channel/{edits[0].message_id}", session.calls[-1].text)
+                self.assertIn(f"{link_base}/{edits[0].message_id}", session.calls[-1].text)
                 await react("✍")
                 await message(text="/report")
                 self.assertIn("✍️ 1", session.calls[-1].text)

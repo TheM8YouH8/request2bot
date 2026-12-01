@@ -4,6 +4,7 @@ from datetime import datetime, time, timedelta
 from aiogram.types import LinkPreviewOptions
 
 from categories import routing_for_category
+from channels import post_link
 from incidents import REPORT_DELIVERY, REPORT_FORMATION, retry_operation
 from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED
 
@@ -56,7 +57,7 @@ def report_pages(storage, channel_id, username, day, zone, *, missing_assignees=
             if len(summary) > 100:
                 summary = summary[:97] + "…"
             line = (f"\n№ {row['id']:04d} · {row['category']} — {summary}"
-                    f"\nhttps://t.me/{username}/{row['message_id']}")
+                    f"\n{post_link(channel_id, username, row['message_id'])}")
             if index == len(rows) - 1:
                 line += footer
             # Leave room for a section heading and keep well below Telegram's limit.
@@ -88,7 +89,7 @@ async def deliver_report(bot, target, storage, channel_id, username, day, zone, 
     alerts.clear(REPORT_FORMATION, scope)
     for category, row in missing_assignees.items():
         await alerts.missing_assignee(
-            bot, channel_id, category, row["id"], f"https://t.me/{username}/{row['message_id']}",
+            bot, channel_id, category, row["id"], post_link(channel_id, username, row["message_id"]),
         )
     try:
         await send_report(bot, target, pages)

@@ -37,6 +37,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from categories import CATEGORIES, routing_for_category
+from channels import post_link
 from incidents import (
     CHANNEL_PERMISSIONS,
     DISCUSSION_PERMISSIONS,
@@ -179,7 +180,7 @@ async def complete_post(bot, storage, request, username, alerts):
         if not (isinstance(error, TelegramBadRequest) and "message is not modified" in error.message.lower()):
             await alerts.report(
                 bot, PUBLICATION, f"{request['channel_id']}:{request['id']}:caption", error,
-                request_id=request["id"], link=f"https://t.me/{username}/{request['message_id']}",
+                request_id=request["id"], link=post_link(request["channel_id"], username, request["message_id"]),
             )
             return
     try:
@@ -187,12 +188,12 @@ async def complete_post(bot, storage, request, username, alerts):
     except sqlite3.Error as error:
         await alerts.report(
             bot, PUBLICATION, f"{request['channel_id']}:{request['id']}:caption", error,
-            request_id=request["id"], link=f"https://t.me/{username}/{request['message_id']}",
+            request_id=request["id"], link=post_link(request["channel_id"], username, request["message_id"]),
         )
 
 
 def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0, *,
-                 alerts=None, discussion_id=None):
+                 alerts=None, discussion_id=None, invite_link=None):
     router = Router()
     router.message.filter(F.chat.type == "private")
     router.callback_query.filter(F.message.chat.type == "private")
@@ -260,10 +261,46 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         await message.answer("Где обнаружили дефект?",
                              reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
+    async def has_channel_access(bot, message, user_id):
+        if username:
+            return True
+        buttons = []
+        if invite_link:
+            buttons.append([InlineKeyboardButton(text="Вступить в канал", url=invite_link)])
+        buttons.append([InlineKeyboardButton(text="Проверить подписку", callback_data="check_subscription")])
+        markup = InlineKeyboardMarkup(inline_keyboard=buttons)
+        try:
+            member = await retry_operation(lambda: bot.get_chat_member(channel_id, user_id), repeat_safe=True)
+        except TelegramAPIError as error:
+            log.warning("Не удалось проверить подписку на канал %s (%s)", channel_id, type(error).__name__)
+            await message.answer(
+                "Проверка подписки временно недоступна. Повторите попытку позже.", reply_markup=markup,
+            )
+            return False
+        if member.status in {"member", "administrator", "creator"} or (
+            member.status == "restricted" and member.is_member
+        ):
+            return True
+        text = "Для регистрации обращения необходимо вступить в канал обращений. После вступления повторите попытку."
+        if not invite_link:
+            text += "\nПригласительную ссылку можно получить у администратора."
+        await message.answer(text, reply_markup=markup)
+        return False
+
     @router.message(Command("new"))
     @router.message(F.text == NEW)
-    async def start_form(message: Message, state: FSMContext):
-        await ask_category(message, state)
+    async def start_form(message: Message, state: FSMContext, bot: Bot):
+        if await has_channel_access(bot, message, message.from_user.id):
+            await ask_category(message, state)
+
+    @router.callback_query(F.data == "check_subscription")
+    async def recheck_subscription(callback: CallbackQuery, state: FSMContext, bot: Bot):
+        await callback.answer()
+        if await has_channel_access(bot, callback.message, callback.from_user.id):
+            if await state.get_state() == Form.review.state:
+                await callback.message.answer("Подписка подтверждена. Нажмите «Отправить» под предпросмотром.")
+            else:
+                await ask_category(callback.message, state)
 
     @router.callback_query(Form.category, F.data.startswith("category:"))
     async def choose_category(callback: CallbackQuery, state: FSMContext):
@@ -385,7 +422,7 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
     async def acknowledge(message, request):
         await message.answer(
             f"Обращение № {request['id']:04d} опубликовано.\n"
-            f"https://t.me/{username}/{request['message_id']}"
+            f"{post_link(channel_id, username, request['message_id'])}"
         )
 
     @router.callback_query(F.data.regexp(r"^send:[0-9a-f]{32}$"))
@@ -412,6 +449,8 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
             await callback.answer("Эта кнопка устарела. Начните новое обращение.", show_alert=True)
             return
         await callback.answer()
+        if not await has_channel_access(bot, callback.message, callback.from_user.id):
+            return
         try:
             request, should_send = await retry_operation(
                 lambda: storage.reserve_request(
@@ -457,7 +496,7 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
                 "Сообщите этот номер администратору для сверки."
             )
             return
-        link = f"https://t.me/{username}/{post.message_id}"
+        link = post_link(channel_id, username, post.message_id)
         try:
             await retry_operation(
                 lambda: storage.record_publication(request["id"], post.message_id, int(post.date.timestamp())),
@@ -481,7 +520,7 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         if match is None:
             return
         request_id = int(match[1])
-        link = f"https://t.me/{username}/{post.message_id}"
+        link = post_link(channel_id, username, post.message_id)
         scope = f"{channel_id}:{request_id}:reconciliation"
         try:
             request = await retry_operation(
@@ -589,7 +628,9 @@ async def check_discussion_permissions(bot, alerts, channel_id, discussion_id, b
 async def main(check_only):
     load_dotenv()
     token = os.environ.get("BOT_TOKEN")
-    channel = os.getenv("CHANNEL", "@epguleavrequest")
+    channel_config = os.getenv("CHANNEL", "@epguleavrequest").strip()
+    channel = int(channel_config) if re.fullmatch(r"-[0-9]{1,16}", channel_config) else channel_config
+    invite_link = os.getenv("CHANNEL_INVITE_LINK", "").strip()
     if not token:
         raise SystemExit("Укажите BOT_TOKEN в окружении или в .env.")
     admin_ids = parse_report_admin_ids(os.getenv("REPORT_ADMIN_IDS", ""))
@@ -614,13 +655,13 @@ async def main(check_only):
                 bot, CHANNEL_PERMISSIONS, f"config:{channel}", channel_access, repeat_safe=True,
             )
             alerts.clear(CHANNEL_PERMISSIONS, f"config:{channel}")
-        if chat.type != "channel" or not chat.username:
+        if chat.type != "channel":
             if not check_only:
                 await alerts.report(
                     bot, CHANNEL_PERMISSIONS, chat.id,
-                    ValueError("CHANNEL должен указывать на публичный Telegram-канал."),
+                    ValueError("CHANNEL должен указывать на Telegram-канал."),
                 )
-            raise SystemExit("CHANNEL должен указывать на публичный Telegram-канал.")
+            raise SystemExit("CHANNEL должен указывать на Telegram-канал.")
         allowed = (member.status == "administrator" and getattr(member, "can_post_messages", False)
                    if check_only else await check_channel_permissions(bot, alerts, chat.id, member))
         if not allowed:
@@ -630,12 +671,17 @@ async def main(check_only):
             reactions = chat.available_reactions
             available = ("все стандартные" if reactions is None else
                          ", ".join(item.emoji for item in reactions if isinstance(item, ReactionTypeEmoji)))
-            print(f"Бот @{identity.username}, канал @{chat.username}, публикация разрешена.")
+            name = f"@{chat.username}" if chat.username else "приватный канал"
+            print(f"Бот @{identity.username}, {name} ({chat.id}), публикация разрешена.")
+            if not chat.username:
+                print("Пригласительная ссылка: " + ("настроена" if invite_link else "не настроена"))
             print(f"Группа обсуждений: {chat.linked_chat_id or 'не подключена'}. Реакции: {available or 'нет'}.")
             print(f"Активный webhook: {'да' if webhook.url else 'нет'}.")
             return
         if webhook.url:
             raise SystemExit("У бота активен webhook. Для запуска в режиме polling его нужно отключить.")
+        if not chat.username and not invite_link:
+            log.warning("CHANNEL_INVITE_LINK не задан. Кнопка вступления в приватный канал недоступна.")
         await check_discussion_permissions(bot, alerts, chat.id, chat.linked_chat_id, identity.id)
         if chat.available_reactions is not None:
             emoji = {item.emoji for item in chat.available_reactions if isinstance(item, ReactionTypeEmoji)}
@@ -648,6 +694,7 @@ async def main(check_only):
         dispatcher = Dispatcher()
         dispatcher.include_router(build_router(
             storage, chat.id, chat.username, admin_ids, zone, alerts=alerts, discussion_id=chat.linked_chat_id,
+            invite_link=invite_link,
         ))
         commands = [
             BotCommand(command="start", description="Открыть меню"),
