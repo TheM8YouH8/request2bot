@@ -176,11 +176,11 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 if private_channel:
                     blocked = session.calls[-1]
                     self.assertIn("необходимо вступить", blocked.text)
-                    join_button, recheck_button = blocked.reply_markup.inline_keyboard
-                    self.assertEqual(join_button[0].url, invite)
-                    self.assertEqual(recheck_button[0].text, "Проверить подписку")
+                    [[recheck_button]] = blocked.reply_markup.inline_keyboard
+                    self.assertIsNone(recheck_button.url)
+                    self.assertEqual(recheck_button.text, "Проверить подписку")
                     session.member_status = "member"
-                    await click(recheck_button[0].callback_data)
+                    await click(recheck_button.callback_data)
                 buttons = session.calls[-1].reply_markup.inline_keyboard
                 self.assertEqual([row[0].text for row in buttons], list(CATEGORIES))
                 self.assertEqual(len(buttons), 11)

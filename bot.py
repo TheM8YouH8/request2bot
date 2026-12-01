@@ -264,11 +264,9 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
     async def has_channel_access(bot, message, user_id):
         if username:
             return True
-        buttons = []
-        if invite_link:
-            buttons.append([InlineKeyboardButton(text="Вступить в канал", url=invite_link)])
-        buttons.append([InlineKeyboardButton(text="Проверить подписку", callback_data="check_subscription")])
-        markup = InlineKeyboardMarkup(inline_keyboard=buttons)
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Проверить подписку", callback_data="check_subscription"),
+        ]])
         try:
             member = await retry_operation(lambda: bot.get_chat_member(channel_id, user_id), repeat_safe=True)
         except TelegramAPIError as error:
@@ -681,7 +679,7 @@ async def main(check_only):
         if webhook.url:
             raise SystemExit("У бота активен webhook. Для запуска в режиме polling его нужно отключить.")
         if not chat.username and not invite_link:
-            log.warning("CHANNEL_INVITE_LINK не задан. Кнопка вступления в приватный канал недоступна.")
+            log.warning("CHANNEL_INVITE_LINK не задан.")
         await check_discussion_permissions(bot, alerts, chat.id, chat.linked_chat_id, identity.id)
         if chat.available_reactions is not None:
             emoji = {item.emoji for item in chat.available_reactions if isinstance(item, ReactionTypeEmoji)}
