@@ -55,7 +55,7 @@ class ReminderTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_awaited_once()
         first = self.bot.send_message.await_args
         self.assertEqual(first.args[0], DISCUSSION)
-        self.assertIn("@ya_rouse_love", first.args[1])
+        self.assertIn("@dim345", first.args[1])
         self.assertEqual(first.kwargs["reply_parameters"].message_id, 122)
         self.assertFalse(first.kwargs["reply_parameters"].allow_sending_without_reply)
 

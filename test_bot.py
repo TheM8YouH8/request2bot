@@ -75,7 +75,7 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
             "ИИ-ассистент (кнопка, услуги, каталог жизненных ситуаций)": "@serjhzz",
             "Центр уведомлений": "@serjhzz",
             "Сплеш скрин и фотогалерея": "@annrogozhina",
-            "Платежи": "@ya_rouse_love",
+            "Платежи": "@dim345",
             "Профиль и настройки": "@yonjioo",
             "Ачивки": "@oks_asachenko",
             "Авторизация (биометрия и аватары)": "@oks_asachenko",
@@ -105,6 +105,25 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_publish_text_without_media(self):
         await self.check_publication("text")
+
+    async def test_pending_payment_post_with_previous_assignee_can_be_reconciled(self):
+        storage = Storage(Path(":memory:"))
+        self.addCleanup(storage.db.close)
+        request, _ = storage.reserve_request("old-payment", CHANNEL, "Платежи", "Описание", [])
+        dispatcher = Dispatcher()
+        dispatcher.include_router(build_router(storage, CHANNEL, "test_channel", set(), ZONE))
+        post = Update.model_validate({
+            "update_id": 1,
+            "channel_post": {
+                "message_id": 42, "date": NOW, "chat": {"id": CHANNEL, "type": "channel"},
+                "text": request_caption(
+                    request["id"], "Платежи", "Описание", None, assignee_override="@ya_rouse_love",
+                ),
+            },
+        })
+        async with Bot("123456:fake", session=RecordingSession()) as bot:
+            await dispatcher.feed_update(bot, post)
+        self.assertEqual(storage.find_request("old-payment")["message_id"], 42)
 
     async def test_publish_video_with_separate_description(self):
         await self.check_publication("video")
@@ -293,15 +312,16 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(request["status"], status)
                 await react("🤝")
                 await message(text="/report")
-                self.assertIn("🤝 Обработано", session.calls[-1].text)
-                self.assertIn(f"{link_base}/{edits[0].message_id}", session.calls[-1].text)
+                self.assertIn("Всего: 0", session.calls[-1].text)
+                self.assertNotIn(f"{link_base}/{edits[0].message_id}", session.calls[-1].text)
                 await react("✍")
+                self.assertEqual(storage.requests_for_period(CHANNEL, NOW - 1, NOW + 1)[0]["status"], STATUS_PLANNED)
                 await message(text="/report")
-                self.assertIn("✍️ 1", session.calls[-1].text)
-                self.assertIn("✍️ Задача запланирована", session.calls[-1].text)
+                self.assertIn("Всего: 0", session.calls[-1].text)
                 await react("👀")
                 await message(text="/report")
-                self.assertIn("👀 Просмотрено", session.calls[-1].text)
+                self.assertIn("👀 Просмотрено, но не зафиксировано решение", session.calls[-1].text)
+                self.assertIn(f"{link_base}/{edits[0].message_id}", session.calls[-1].text)
 
     def test_existing_database_migrates_viewed_status(self):
         with ExitStack() as resources:
@@ -347,43 +367,56 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
                 "Обращение № 0001\nКатегория — Главный экран\nОписание — Описание",
             )
 
-    def test_report_includes_unprocessed_backlog_and_lists_unique_assignees(self):
+    def test_report_splits_unprocessed_and_viewed_with_unique_assignees_per_section(self):
         storage = Storage(Path(":memory:"))
         self.addCleanup(storage.db.close)
         day = datetime(2026, 11, 30, 12, tzinfo=ZONE)
         previous_day = day - timedelta(days=1)
+        next_day = day + timedelta(days=1)
 
         cases = (
-            (10, "Авторизация", previous_day, False, CHANNEL),
-            (11, "Госдоки и госкан", day, False, CHANNEL),
-            (12, "Платежи", previous_day, False, CHANNEL),
-            (13, "Семейный доступ", day, True, CHANNEL),
-            (14, "Профиль и настройки", previous_day, True, CHANNEL),
-            (15, "Центр уведомлений", day, False, CHANNEL - 1),
+            (10, "Авторизация", previous_day, (False, False, False), CHANNEL),
+            (11, "Платежи", day, (False, False, False), CHANNEL),
+            (12, "Платежи", previous_day, (False, False, False), CHANNEL),
+            (13, "Семейный доступ", day, (True, False, False), CHANNEL),
+            (14, "Профиль и настройки", previous_day, (True, False, False), CHANNEL),
+            (15, "Центр уведомлений", day, (False, False, False), CHANNEL - 1),
+            (16, "Семейный доступ", day, (False, False, False), CHANNEL),
+            (17, "Госдоки и госкан", previous_day, (False, False, False), CHANNEL),
+            (18, "Платежи", previous_day, (True, False, False), CHANNEL),
+            (19, "Профиль и настройки", day, (True, True, False), CHANNEL),
+            (20, "Сплеш скрин и фотогалерея", day, (True, False, True), CHANNEL),
+            (21, "Другое", next_day, (False, False, False), CHANNEL),
         )
-        for message_id, category, published_at, viewed, channel_id in cases:
+        for message_id, category, published_at, reactions, channel_id in cases:
             request, _ = storage.reserve_request(str(message_id), channel_id, category, "Описание", [])
             storage.record_publication(request["id"], message_id, int(published_at.timestamp()))
-            if viewed:
-                storage.record_reactions(channel_id, message_id, "total", True, False, False)
+            storage.record_reactions(channel_id, message_id, "total", *reactions)
         storage.reserve_request("pending", CHANNEL, "Другое", "Не опубликовано", [])
 
         report = "\n".join(report_pages(storage, CHANNEL, "test_channel", day.date(), ZONE))
-        self.assertIn("Всего: 4 · ⚪ 3 · 👀 1 · ✍️ 0 · 🤝 0\nЗа день: 2", report)
-        backlog, viewed = report.split("👀 Просмотрено", 1)
-        self.assertIn("⚪ Не обработано (за всё время)", backlog)
-        for message_id in (10, 11, 12):
-            self.assertEqual(backlog.count(f"https://t.me/test_channel/{message_id}"), 1)
-        self.assertTrue(backlog.rstrip().endswith("Ответственные — @oks_asachenko, @ya_rouse_love"))
-        self.assertIn("https://t.me/test_channel/13", viewed)
-        for message_id in (14, 15):
+        self.assertIn("Всего: 8 · ⚪ Сегодня: 2 · ⚪ Прошлые периоды: 3 · 👀 3", report)
+        pending, viewed = report.split("👀 Просмотрено, но не зафиксировано решение", 1)
+        today, backlog = pending.split("⚪ Не обработано за прошлые периоды", 1)
+        self.assertIn("⚪ Не обработано за сегодня", today)
+        for section, message_ids, assignees in (
+            (today, (11, 16), "@dim345"),
+            (backlog, (10, 12, 17), "@oks_asachenko, @dim345"),
+            (viewed, (13, 14, 18), "@dim345, @yonjioo"),
+        ):
+            for message_id in message_ids:
+                link = f"https://t.me/test_channel/{message_id}"
+                self.assertIn(link, section)
+                self.assertEqual(report.count(link), 1)
+            self.assertTrue(section.rstrip().endswith(f"Ответственные — {assignees}"))
+        for message_id in (15, 19, 20, 21):
             self.assertNotIn(f"https://t.me/test_channel/{message_id}", report)
         self.assertNotIn("Не опубликовано", report)
+        self.assertNotIn("@ya_rouse_love", report)
 
-        next_day = day.date() + timedelta(days=1)
-        backlog_only = "\n".join(report_pages(storage, CHANNEL, "test_channel", next_day, ZONE))
-        self.assertIn("Всего: 3 · ⚪ 3 · 👀 0 · ✍️ 0 · 🤝 0\nЗа день: 0", backlog_only)
-        self.assertIn("Ответственные — @oks_asachenko, @ya_rouse_love", backlog_only)
+        later = next_day.date() + timedelta(days=1)
+        backlog_only = "\n".join(report_pages(storage, CHANNEL, "test_channel", later, ZONE))
+        self.assertIn("Всего: 9 · ⚪ Сегодня: 0 · ⚪ Прошлые периоды: 6 · 👀 3", backlog_only)
 
     def test_report_keeps_late_requests_and_splits_long_lists(self):
         storage = Storage(Path(":memory:"))

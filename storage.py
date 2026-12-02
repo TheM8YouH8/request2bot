@@ -249,13 +249,22 @@ class Storage:
                 (sent_at, request_id, kind, attempt),
             )
 
-    def requests_for_period(self, channel_id, start, end, *, include_backlog=False):
+    def requests_for_period(self, channel_id, start, end):
         return self.db.execute(
             """SELECT * FROM requests
                WHERE channel_id = ? AND message_id IS NOT NULL AND published_at IS NOT NULL
-                 AND ((published_at >= ? AND published_at < ?) OR (? AND status = ?))
+                 AND published_at >= ? AND published_at < ?
                ORDER BY id""",
-            (channel_id, start, end, include_backlog, STATUS_NEW),
+            (channel_id, start, end),
+        ).fetchall()
+
+    def requests_for_report(self, channel_id, end):
+        return self.db.execute(
+            """SELECT * FROM requests
+               WHERE channel_id = ? AND message_id IS NOT NULL AND published_at IS NOT NULL
+                 AND (status = ? OR (status = ? AND published_at < ?))
+               ORDER BY id""",
+            (channel_id, STATUS_VIEWED, STATUS_NEW, end),
         ).fetchall()
 
     def reserve_report(self, channel_id, day):

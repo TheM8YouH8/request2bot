@@ -6,51 +6,44 @@ from aiogram.types import LinkPreviewOptions
 from categories import routing_for_category
 from channels import post_link
 from incidents import REPORT_DELIVERY, REPORT_FORMATION, retry_operation
-from storage import STATUS_DONE, STATUS_NEW, STATUS_PLANNED, STATUS_VIEWED
-
-
-GROUPS = (
-    (STATUS_NEW, "⚪"),
-    (STATUS_VIEWED, "👀"),
-    (STATUS_PLANNED, "✍️"),
-    (STATUS_DONE, "🤝"),
-)
+from storage import STATUS_VIEWED
 
 
 def report_pages(storage, channel_id, username, day, zone, *, missing_assignees=None):
     start = datetime.combine(day, time.min, zone).timestamp()
     end = datetime.combine(day + timedelta(days=1), time.min, zone).timestamp()
-    requests = storage.requests_for_period(channel_id, start, end, include_backlog=True)
+    requests = storage.requests_for_report(channel_id, end)
     title = f"Отчёт за {day:%d.%m.%Y}"
-    totals = " · ".join(
-        f"{icon} {sum(row['status'] == status for row in requests)}"
-        for status, icon in GROUPS
+    today, previous, viewed = [], [], []
+    for row in requests:
+        if row["status"] == STATUS_VIEWED:
+            viewed.append(row)
+        elif row["published_at"] >= start:
+            today.append(row)
+        else:
+            previous.append(row)
+    sections = (
+        ("⚪ Не обработано за сегодня", today),
+        ("⚪ Не обработано за прошлые периоды", previous),
+        ("👀 Просмотрено, но не зафиксировано решение", viewed),
     )
-    header = f"{title}\nВсего: {len(requests)} · {totals}"
-    day_total = sum(start <= row["published_at"] < end for row in requests)
-    if day_total != len(requests):
-        header += f"\nЗа день: {day_total}"
+    header = (f"{title}\nВсего: {len(requests)}"
+              f" · ⚪ Сегодня: {len(today)} · ⚪ Прошлые периоды: {len(previous)} · 👀 {len(viewed)}")
     if not requests:
-        return [header + "\n\nЗа этот день обращений пока нет."]
+        return [header + "\n\nОбращений для отчёта пока нет."]
 
     pages = [header]
-    for status, icon in GROUPS:
-        rows = [row for row in requests if row["status"] == status]
+    for heading, rows in sections:
         if not rows:
             continue
-        heading = f"{icon} {status}"
-        footer = ""
-        if status == STATUS_NEW:
-            heading += " (за всё время)"
-            assignees = {}
-            for row in rows:
-                _, assignee = routing_for_category(row["category"])
-                if assignee:
-                    assignees[assignee] = None
-                elif missing_assignees is not None:
-                    missing_assignees.setdefault(row["category"], row)
-            if assignees:
-                footer = "\n\nОтветственные — " + ", ".join(assignees)
+        assignees = {}
+        for row in rows:
+            _, assignee = routing_for_category(row["category"])
+            if assignee:
+                assignees[assignee] = None
+            elif missing_assignees is not None:
+                missing_assignees.setdefault(row["category"], row)
+        footer = "\n\nОтветственные — " + ", ".join(assignees) if assignees else ""
         section = f"\n\n{heading}"
         for index, row in enumerate(rows):
             summary = " ".join(row["description"].split())

@@ -111,8 +111,11 @@ def request_details(category, description, contact, assignee=None):
     return text
 
 
-def request_caption(number, category, description, contact, message_id=None, *, include_assignee=True):
+def request_caption(number, category, description, contact, message_id=None, *, include_assignee=True,
+                    assignee_override=None):
     tag, assignee = routing_for_category(category)
+    if assignee_override is not None:
+        assignee = assignee_override
     details = request_details(category, description, contact, assignee if include_assignee else None)
     text = f"Обращение № {number:04d}\n{details}"
     if message_id is not None:
@@ -535,7 +538,12 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         legacy = request_caption(*fields, include_assignee=False)
         tag, _ = routing_for_category(request["category"])
         # Pending posts from earlier versions may omit the assignee or hashtag.
-        if body in (expected, legacy) or (tag and body == legacy.removesuffix(f"\n\n{tag}")):
+        acceptable = {expected, legacy}
+        if tag:
+            acceptable.add(legacy.removesuffix(f"\n\n{tag}"))
+        if request["category"] == "Платежи":
+            acceptable.add(request_caption(*fields, assignee_override="@ya_rouse_love"))
+        if body in acceptable:
             try:
                 await retry_operation(
                     lambda: storage.record_publication(request_id, post.message_id, int(post.date.timestamp())),
