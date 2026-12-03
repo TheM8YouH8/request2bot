@@ -12,7 +12,7 @@ from aiogram.methods import SendMessage
 
 from bot import check_channel_permissions, check_discussion_permissions
 from incidents import CHANNEL_PERMISSIONS, DISCUSSION_PERMISSIONS, REMINDER, CriticalAlerts, retry_operation
-from reports import deliver_report
+from reports import deliver_daily_report, deliver_report
 from storage import Storage
 
 
@@ -20,6 +20,29 @@ ZONE = ZoneInfo("Europe/Moscow")
 
 
 class IncidentTest(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_report_waits_for_pending_updates_before_reserving(self):
+        storage = Storage(Path(":memory:"))
+        self.addCleanup(storage.db.close)
+        bot = SimpleNamespace(
+            get_webhook_info=AsyncMock(side_effect=[
+                SimpleNamespace(pending_update_count=2),
+                SimpleNamespace(pending_update_count=0),
+            ]),
+            send_message=AsyncMock(),
+        )
+        alerts = CriticalAlerts(storage, set(), ZONE)
+        day = date(2026, 12, 2)
+
+        await deliver_daily_report(bot, storage, -10, "example", day, ZONE, alerts)
+        self.assertFalse(storage.report_reserved(-10, day.isoformat()))
+        bot.send_message.assert_not_awaited()
+
+        await deliver_daily_report(bot, storage, -10, "example", day, ZONE, alerts)
+        await deliver_daily_report(bot, storage, -10, "example", day, ZONE, alerts)
+        self.assertTrue(storage.report_reserved(-10, day.isoformat()))
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.get_webhook_info.await_count, 2)
+
     async def test_only_safe_retries_and_three_retry_limit(self):
         method = SendMessage(chat_id=30, text="Пост")
         limited = TelegramRetryAfter(method, "Too Many Requests", retry_after=6)

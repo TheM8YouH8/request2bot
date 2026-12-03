@@ -40,6 +40,8 @@ class Storage:
                 handshake INTEGER NOT NULL,
                 planned INTEGER NOT NULL DEFAULT 0,
                 has_reaction INTEGER NOT NULL DEFAULT 0,
+                other_reaction INTEGER NOT NULL DEFAULT 0,
+                observed_at INTEGER,
                 PRIMARY KEY (request_id, actor)
             );
             CREATE TABLE IF NOT EXISTS request_attachments (
@@ -90,6 +92,13 @@ class Storage:
             if "has_reaction" not in columns:
                 self.db.execute("ALTER TABLE reactions ADD COLUMN has_reaction INTEGER NOT NULL DEFAULT 0")
                 self.db.execute("UPDATE reactions SET has_reaction = (eyes OR handshake OR planned)")
+            if "other_reaction" not in columns:
+                self.db.execute("ALTER TABLE reactions ADD COLUMN other_reaction INTEGER NOT NULL DEFAULT 0")
+                self.db.execute(
+                    "UPDATE reactions SET other_reaction = 1 WHERE has_reaction AND NOT (eyes OR handshake OR planned)"
+                )
+            if "observed_at" not in columns:
+                self.db.execute("ALTER TABLE reactions ADD COLUMN observed_at INTEGER")
 
     def reserve_request(self, confirmation, channel_id, category, description, attachments, contact=None):
         media_kind, file_id = attachments[0] if attachments else ("text", "")
@@ -160,7 +169,7 @@ class Storage:
             self.db.execute("UPDATE requests SET caption_ready = 1 WHERE id = ?", (request_id,))
 
     def record_reactions(self, channel_id, message_id, actor, eyes, handshake, planned, *,
-                         has_reaction=False, changed_at=None):
+                         has_reaction=False, other_reaction=False, changed_at=None):
         with self.db:
             request = self.db.execute(
                 "SELECT id FROM requests WHERE channel_id = ? AND message_id = ?",
@@ -169,22 +178,33 @@ class Storage:
             if request is None:
                 return
             request_id = request["id"]
+            if changed_at is not None:
+                last_seen = self.db.execute(
+                    "SELECT MAX(observed_at) FROM reactions WHERE request_id = ? AND actor IN (?, 'total')",
+                    (request_id, actor),
+                ).fetchone()[0]
+                if last_seen is not None and changed_at < last_seen:
+                    return
             if actor == "total":
-                self.db.execute("DELETE FROM reactions WHERE request_id = ?", (request_id,))
-            else:
-                # A named update carries the current actor's reactions, not a chat total.
+                # The full snapshot replaces older per-user updates, but may be
+                # delivered after a more recent change by an individual.
                 self.db.execute(
-                    "DELETE FROM reactions WHERE request_id = ? AND actor = 'total'", (request_id,)
+                    """DELETE FROM reactions WHERE request_id = ?
+                       AND (? IS NULL OR observed_at IS NULL OR observed_at <= ?)""",
+                    (request_id, changed_at, changed_at),
                 )
-            has_reaction = has_reaction or eyes or handshake or planned
-            if has_reaction:
+            has_reaction = has_reaction or eyes or handshake or planned or other_reaction
+            other_reaction = other_reaction or (has_reaction and not (eyes or handshake or planned))
+            if has_reaction or changed_at is not None:
                 self.db.execute(
-                    """INSERT INTO reactions (request_id, actor, eyes, handshake, planned, has_reaction)
-                       VALUES (?, ?, ?, ?, ?, ?)
+                    """INSERT INTO reactions
+                         (request_id, actor, eyes, handshake, planned, has_reaction, other_reaction, observed_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(request_id, actor) DO UPDATE
                        SET eyes = excluded.eyes, handshake = excluded.handshake, planned = excluded.planned,
-                           has_reaction = excluded.has_reaction""",
-                    (request_id, actor, eyes, handshake, planned, has_reaction),
+                           has_reaction = excluded.has_reaction, other_reaction = excluded.other_reaction,
+                           observed_at = excluded.observed_at""",
+                    (request_id, actor, eyes, handshake, planned, has_reaction, other_reaction, changed_at),
                 )
             else:
                 self.db.execute(
@@ -260,12 +280,23 @@ class Storage:
 
     def requests_for_report(self, channel_id, end):
         return self.db.execute(
-            """SELECT * FROM requests
-               WHERE channel_id = ? AND message_id IS NOT NULL AND published_at IS NOT NULL
-                 AND (status = ? OR (status = ? AND published_at < ?))
-               ORDER BY id""",
-            (channel_id, STATUS_VIEWED, STATUS_NEW, end),
+            """SELECT q.*, COALESCE(MAX(r.eyes), 0) AS has_eyes
+               FROM requests q LEFT JOIN reactions r ON r.request_id = q.id
+               WHERE q.channel_id = ? AND q.message_id IS NOT NULL AND q.published_at IS NOT NULL
+                 AND q.status NOT IN (?, ?)
+               GROUP BY q.id
+               HAVING COALESCE(MAX(r.handshake), 0) = 0 AND COALESCE(MAX(r.planned), 0) = 0
+                 AND COALESCE(MAX(r.other_reaction), 0) = 0
+                 AND (has_eyes = 1 OR (COALESCE(MAX(r.has_reaction), 0) = 0
+                                      AND q.status = ? AND q.published_at < ?))
+               ORDER BY q.id""",
+            (channel_id, STATUS_PLANNED, STATUS_DONE, STATUS_NEW, end),
         ).fetchall()
+
+    def report_reserved(self, channel_id, day):
+        return self.db.execute(
+            "SELECT 1 FROM daily_reports WHERE channel_id = ? AND day = ?", (channel_id, day)
+        ).fetchone() is not None
 
     def reserve_report(self, channel_id, day):
         with self.db:

@@ -6,7 +6,6 @@ from aiogram.types import LinkPreviewOptions
 from categories import routing_for_category
 from channels import post_link
 from incidents import REPORT_DELIVERY, REPORT_FORMATION, retry_operation
-from storage import STATUS_VIEWED
 
 
 def report_pages(storage, channel_id, username, day, zone, *, missing_assignees=None):
@@ -16,7 +15,7 @@ def report_pages(storage, channel_id, username, day, zone, *, missing_assignees=
     title = f"Отчёт за {day:%d.%m.%Y}"
     today, previous, viewed = [], [], []
     for row in requests:
-        if row["status"] == STATUS_VIEWED:
+        if row["has_eyes"]:
             viewed.append(row)
         elif row["published_at"] >= start:
             today.append(row)
@@ -92,22 +91,32 @@ async def deliver_report(bot, target, storage, channel_id, username, day, zone, 
     alerts.clear(REPORT_DELIVERY, scope)
 
 
+async def deliver_daily_report(bot, storage, channel_id, username, day, zone, alerts):
+    day_key = day.isoformat()
+    scope = f"{channel_id}:{channel_id}:{day_key}"
+    if await alerts.run(bot, REPORT_FORMATION, scope,
+                        lambda: storage.report_reserved(channel_id, day_key), repeat_safe=True):
+        return
+    # On a restart, the polling loop may not have processed Telegram's queue yet.
+    webhook = await alerts.run(bot, REPORT_FORMATION, scope, bot.get_webhook_info, repeat_safe=True)
+    if webhook.pending_update_count:
+        return
+    if await alerts.run(bot, REPORT_FORMATION, scope,
+                        lambda: storage.reserve_report(channel_id, day_key), repeat_safe=True):
+        await deliver_report(bot, channel_id, storage, channel_id, username, day, zone, alerts)
+        await alerts.run(bot, REPORT_DELIVERY, scope,
+                         lambda: storage.finish_report(channel_id, day_key), repeat_safe=True)
+
+
 async def run_schedule(bot, storage, channel_id, username, report_time, zone, repair_captions, alerts):
     while True:
         await repair_captions()
         now = datetime.now(zone)
         # Run after the day closes so late-night requests are included.
         day = now.date() - timedelta(days=1)
-        day_key = day.isoformat()
         if now.time() >= report_time:
-            scope = f"{channel_id}:{channel_id}:{day_key}"
-
             try:
-                if await alerts.run(bot, REPORT_FORMATION, scope,
-                                    lambda: storage.reserve_report(channel_id, day_key), repeat_safe=True):
-                    await deliver_report(bot, channel_id, storage, channel_id, username, day, zone, alerts)
-                    await alerts.run(bot, REPORT_DELIVERY, scope,
-                                     lambda: storage.finish_report(channel_id, day_key), repeat_safe=True)
+                await deliver_daily_report(bot, storage, channel_id, username, day, zone, alerts)
             except Exception:
                 # The incident is logged and a reserved report is never resent as a whole.
                 pass

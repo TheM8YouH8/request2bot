@@ -418,6 +418,47 @@ class BotFlowTest(unittest.IsolatedAsyncioTestCase):
         backlog_only = "\n".join(report_pages(storage, CHANNEL, "test_channel", later, ZONE))
         self.assertIn("Всего: 9 · ⚪ Сегодня: 0 · ⚪ Прошлые периоды: 6 · 👀 3", backlog_only)
 
+    def test_report_checks_reactions_even_if_saved_status_is_stale(self):
+        storage = Storage(Path(":memory:"))
+        self.addCleanup(storage.db.close)
+        day = datetime(2026, 12, 3, 10, tzinfo=ZONE)
+        for message_id in range(31, 37):
+            request, _ = storage.reserve_request(str(message_id), CHANNEL, "Другое", "Описание", [])
+            storage.record_publication(request["id"], message_id, int(day.timestamp()))
+        storage.record_reactions(CHANNEL, 31, "total", False, True, False)
+        storage.record_reactions(CHANNEL, 32, "total", True, False, True)
+        storage.record_reactions(CHANNEL, 33, "total", False, False, False, has_reaction=True)
+        storage.record_reactions(CHANNEL, 34, "total", True, False, False, other_reaction=True)
+        storage.record_reactions(CHANNEL, 35, "total", True, False, False)
+        with storage.db:
+            storage.db.execute("UPDATE requests SET status = ? WHERE message_id = 31", (STATUS_NEW,))
+            storage.db.execute("UPDATE requests SET status = ? WHERE message_id = 32", (STATUS_VIEWED,))
+
+        report = "\n".join(report_pages(storage, CHANNEL, "test_channel", day.date(), ZONE))
+        self.assertIn("Всего: 2 · ⚪ Сегодня: 1 · ⚪ Прошлые периоды: 0 · 👀 1", report)
+        for message_id in range(31, 35):
+            self.assertNotIn(f"https://t.me/test_channel/{message_id}", report)
+        today, viewed = report.split("👀 Просмотрено, но не зафиксировано решение", 1)
+        self.assertIn("https://t.me/test_channel/36", today)
+        self.assertIn("https://t.me/test_channel/35", viewed)
+
+    def test_individual_update_and_delayed_snapshot_preserve_latest_reactions(self):
+        storage = Storage(Path(":memory:"))
+        self.addCleanup(storage.db.close)
+        request, _ = storage.reserve_request("test", CHANNEL, "Платежи", "Описание", [])
+        storage.record_publication(request["id"], 42, NOW)
+        storage.record_reactions(CHANNEL, 42, "total", True, False, True, changed_at=NOW + 20)
+        storage.record_reactions(CHANNEL, 42, "user:10", True, False, False, changed_at=NOW + 21)
+        storage.record_reactions(CHANNEL, 42, "total", False, False, False, changed_at=NOW + 19)
+        self.assertEqual(storage.find_request("test")["status"], STATUS_PLANNED)
+        self.assertEqual(storage.requests_for_report(CHANNEL, NOW + 100), [])
+
+        storage.record_reactions(CHANNEL, 42, "total", True, False, False, changed_at=NOW + 22)
+        self.assertEqual(storage.find_request("test")["status"], STATUS_VIEWED)
+        self.assertEqual(storage.requests_for_report(CHANNEL, NOW + 100)[0]["has_eyes"], 1)
+        storage.record_reactions(CHANNEL, 42, "user:10", False, True, False, changed_at=NOW + 21)
+        self.assertEqual(storage.find_request("test")["status"], STATUS_VIEWED)
+
     def test_report_keeps_late_requests_and_splits_long_lists(self):
         storage = Storage(Path(":memory:"))
         self.addCleanup(storage.db.close)

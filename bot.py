@@ -557,22 +557,25 @@ def build_router(storage, channel_id, username, admin_ids, zone, album_delay=1.0
         if event.user is None and event.actor_chat is None:
             return
         actor = f"user:{event.user.id}" if event.user else f"chat:{event.actor_chat.id}"
-        emoji = {item.emoji for item in event.new_reaction if isinstance(item, ReactionTypeEmoji)}
-        record_status(event.message_id, actor, emoji, bool(event.new_reaction), event.date)
+        record_status(event.message_id, actor, event.new_reaction, event.date)
 
     @router.message_reaction_count(F.chat.id == channel_id)
     async def reaction_count(event: MessageReactionCountUpdated):
         active = [item.type for item in event.reactions if item.total_count > 0]
-        emoji = {item.emoji for item in active if isinstance(item, ReactionTypeEmoji)}
-        record_status(event.message_id, "total", emoji, bool(active), event.date)
+        record_status(event.message_id, "total", active, event.date)
 
-    def record_status(message_id, actor, emoji, has_reaction, changed_at):
+    def record_status(message_id, actor, reactions, changed_at):
+        emoji = {item.emoji for item in reactions if isinstance(item, ReactionTypeEmoji)}
+        other_reaction = bool(emoji - {"👀", "🤝", "✍️", "✍"}) or any(
+            not isinstance(item, ReactionTypeEmoji) for item in reactions
+        )
         storage.record_reactions(
             channel_id, message_id, actor,
             eyes="👀" in emoji,
             handshake="🤝" in emoji,
             planned="✍️" in emoji or "✍" in emoji,
-            has_reaction=has_reaction,
+            has_reaction=bool(reactions),
+            other_reaction=other_reaction,
             changed_at=int(changed_at.timestamp()),
         )
 
